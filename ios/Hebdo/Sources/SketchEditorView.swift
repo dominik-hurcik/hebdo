@@ -14,15 +14,34 @@ struct SketchEditorView: View {
         return name
     }
 
+    @State private var json: String?
+    @State private var loadFailed = false
+
     var body: some View {
-        SketchWebView(
-            initialJSON: store.readNote(at: path),
-            theme: colorScheme == .dark ? "dark" : "light",
-            onSave: { json in
-                store.writeNote(at: path, content: json)
+        Group {
+            if let json {
+                SketchWebView(
+                    initialJSON: json,
+                    theme: colorScheme == .dark ? "dark" : "light",
+                    onSave: { json in
+                        store.writeNote(at: path, content: json)
+                    }
+                )
+                .ignoresSafeArea(.container, edges: .bottom)
+            } else if loadFailed {
+                // Never open a sketch we could not read as blank: drawing would save over the real one.
+                ContentUnavailableView(
+                    "Sketch Could Not Be Loaded",
+                    systemImage: "icloud.slash",
+                    description: Text("It may still be downloading from iCloud. Nothing was changed.")
+                )
             }
-        )
-        .ignoresSafeArea(.container, edges: .bottom)
+        }
+        .onAppear {
+            guard json == nil else { return }
+            json = store.readNote(at: path)
+            loadFailed = json == nil
+        }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }

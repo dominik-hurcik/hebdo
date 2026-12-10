@@ -8,6 +8,8 @@ struct NoteNode: Identifiable, Hashable {
     var children: [NoteNode]
 
     var id: String { path }
+    /// Notes and sketches inside, at any depth.
+    var fileCount: Int { isDir ? children.reduce(0) { $0 + $1.fileCount } : 1 }
 }
 
 struct SearchHit: Identifiable, Hashable {
@@ -40,7 +42,12 @@ final class NoteStore: ObservableObject {
     @Published var sketches: [NoteNode] = []
     @Published var journalPaths: Set<String> = []
     @Published var syncSource: SyncSource = .localDevice
+    /// Shown to the user in an alert.
     @Published var errorMessage: String?
+    /// The note or folder the user swiped to delete, until they confirm.
+    @Published var pendingDelete: NoteNode?
+    /// Goes up when iCloud reports changed files, so an open note can show the new text.
+    @Published private(set) var changes = 0
 
     static func isSketch(_ path: String) -> Bool { path.hasSuffix(".excalidraw") }
 
@@ -160,6 +167,7 @@ final class NoteStore: ObservableObject {
             }
         }
         refreshTree()
+        changes += 1
     }
 
     // MARK: - Tree & Files
@@ -222,17 +230,21 @@ final class NoteStore: ObservableObject {
 
     // MARK: - Coordinated Read / Write / CRUD
 
-    func readNote(at relPath: String) -> String {
+    /// nil when the file cannot be read: it is missing, or iCloud has not delivered it yet.
+    /// Callers must not treat that as an empty note, or the next save wipes the real one.
+    func readNote(at relPath: String) -> String? {
         let url = fileURL(for: relPath)
-        var result = ""
+        var result: String?
         var coordError: NSError?
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { target in
-            result = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
+            result = try? String(contentsOf: target, encoding: .utf8)
         }
         return result
     }
 
-    func writeNote(at relPath: String, content: String) {
+    /// False when the save failed. The reason is in `errorMessage`.
+    @discardableResult
+    func writeNote(at relPath: String, content: String) -> Bool {
         let url = fileURL(for: relPath)
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -248,9 +260,23 @@ final class NoteStore: ObservableObject {
         }
         if let err = coordError ?? writeError {
             errorMessage = "Save failed: \(err.localizedDescription)"
-        } else {
-            refreshTree()
+            return false
         }
+        refreshTree()
+        return true
+    }
+
+    /// A save is about to replace text this device never showed (another device wrote it).
+    /// Keeps that text as a note of its own, next to the original.
+    func keepOtherVersion(of relPath: String, content: String) {
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let base = (relPath as NSString).deletingPathExtension
+        let copy = "\(base) (other version \(stamp.string(from: Date()))).md"
+        guard writeNote(at: copy, content: content) else { return }
+        let name = { (p: String) in ((p as NSString).lastPathComponent as NSString).deletingPathExtension }
+        errorMessage = "“\(name(relPath))” was also changed somewhere else. That version is saved as “\(name(copy))”."
     }
 
     func createNote(in dir: String = "") -> String {
@@ -323,9 +349,16 @@ final class NoteStore: ObservableObject {
     func deleteItem(at relPath: String) {
         let url = fileURL(for: relPath)
         var coordError: NSError?
+        var deleteError: Error?
+        // No trash: FileManager.trashItem left the item where it was (iOS 27.2 simulator).
         NSFileCoordinator().coordinate(writingItemAt: url, options: .forDeleting, error: &coordError) { target in
-            try? FileManager.default.removeItem(at: target)
+            do {
+                try FileManager.default.removeItem(at: target)
+            } catch {
+                deleteError = error
+            }
         }
+        if let err = coordError ?? deleteError { errorMessage = "Delete failed: \(err.localizedDescription)" }
         refreshTree()
     }
 
@@ -349,13 +382,10 @@ final class NoteStore: ObservableObject {
         for n in flat {
             if n.name.lowercased().contains(q) {
                 titleHits.append(SearchHit(path: n.path, title: n.name, snippet: n.path))
-            } else {
-                let body = readNote(at: n.path)
-                if let range = body.range(of: q, options: .caseInsensitive) {
-                    let lineRange = body.lineRange(for: range)
-                    let snippet = String(body[lineRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    bodyHits.append(SearchHit(path: n.path, title: n.name, snippet: String(snippet.prefix(90))))
-                }
+            } else if let body = readNote(at: n.path), let range = body.range(of: q, options: .caseInsensitive) {
+                let lineRange = body.lineRange(for: range)
+                let snippet = String(body[lineRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                bodyHits.append(SearchHit(path: n.path, title: n.name, snippet: String(snippet.prefix(90))))
             }
         }
         return Array((titleHits + bodyHits).prefix(50))

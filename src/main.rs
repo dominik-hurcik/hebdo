@@ -173,8 +173,10 @@ fn read_note(path: String) -> Result<String, String> {
     fs::read_to_string(resolve(&path)?).map_err(|e| e.to_string())
 }
 
+/// `base` is the text the editor last saw on disk. Returns true when the file held something
+/// else by now, so the caller can say that an outside edit was replaced (and kept in history).
 #[tauri::command]
-fn write_note(path: String, content: String) -> Result<(), String> {
+fn write_note(path: String, content: String, base: Option<String>) -> Result<bool, String> {
     let p = resolve(&path)?;
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -182,13 +184,16 @@ fn write_note(path: String, content: String) -> Result<(), String> {
     // Write to a temp file then rename, so a crash mid-write never corrupts a note.
     let tmp = p.with_file_name(format!(".{}.tmp", p.file_name().unwrap().to_string_lossy()));
     fs::write(&tmp, &content).map_err(|e| e.to_string())?;
-    backup(&path, &p, &content);
-    fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    let outside = base.is_some_and(|seen| fs::read_to_string(&p).is_ok_and(|now| now != seen));
+    backup(&path, &p, &content, outside);
+    fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+    Ok(outside)
 }
 
 // ---------- page history ----------
 // Before a save overwrites a page, its previous text is copied to
 // <root>/.hebdo/history/<page path>/<unix seconds>.md, at most once every 10 minutes.
+// A version written by someone else (an agent, a sync) is always kept: the editor never showed it.
 // That keeps a version from before each editing session, so a bad edit can be rolled back
 // even after the app restarts. Hidden from the sidebar and search like any dot folder.
 const BACKUP_EVERY: u64 = 10 * 60;
@@ -240,7 +245,7 @@ fn version_ids(dir: &Path) -> Vec<u64> {
     ids
 }
 
-fn backup(rel_path: &str, p: &Path, new: &str) {
+fn backup(rel_path: &str, p: &Path, new: &str, always: bool) {
     let Ok(old) = fs::read_to_string(p) else { return };
     if old.trim().is_empty() || old == new {
         return;
@@ -248,9 +253,13 @@ fn backup(rel_path: &str, p: &Path, new: &str) {
     let dir = history_dir(rel_path);
     let ext = history_ext(rel_path);
     let ids = version_ids(&dir);
-    let t = now();
-    if ids.first().is_some_and(|&last| t.saturating_sub(last) < BACKUP_EVERY) {
+    let mut t = now();
+    if !always && ids.first().is_some_and(|&last| t.saturating_sub(last) < BACKUP_EVERY) {
         return;
+    }
+    // Versions are named by the second. Never write over one made in this same second.
+    while ids.contains(&t) {
+        t += 1;
     }
     if fs::create_dir_all(&dir).is_err() || fs::write(dir.join(format!("{t}{ext}")), old).is_err() {
         return;
@@ -575,7 +584,7 @@ mod tests {
         let c = t.iter().find(|n| n.name == "Context").unwrap();
         assert!(c.link);
         assert_eq!(read_note("Context/deep/spec.md".into()).unwrap(), "hello");
-        write_note("Context/deep/spec.md".into(), "edited".into()).unwrap();
+        write_note("Context/deep/spec.md".into(), "edited".into(), None).unwrap();
         assert_eq!(fs::read_to_string(ext.join("deep/spec.md")).unwrap(), "edited");
         assert!(search("edited".into()).iter().any(|h| h.path == "Context/deep/spec.md"));
         delete("Context".into()).unwrap();
@@ -597,14 +606,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dominote-test-{}", std::process::id()));
         std::env::set_var("DOMINOTE_DIR", &dir);
         let _ = fs::remove_dir_all(&dir);
-        write_note("a.md".into(), "one".into()).unwrap();
-        write_note("a.md".into(), "two".into()).unwrap();
-        write_note("a.md".into(), "three".into()).unwrap();
+        write_note("a.md".into(), "one".into(), None).unwrap();
+        write_note("a.md".into(), "two".into(), None).unwrap();
+        write_note("a.md".into(), "three".into(), None).unwrap();
         let v = history("a.md".into()).unwrap();
         assert_eq!(v.len(), 1, "second change within 10 minutes is not backed up");
         assert_eq!(read_version("a.md".into(), v[0].id.clone()).unwrap(), "one");
+        // Someone else wrote the file since the editor read "three": that text is always kept.
+        fs::write(dir.join("a.md"), "from an agent").unwrap();
+        assert!(write_note("a.md".into(), "four".into(), Some("three".into())).unwrap());
+        assert!(!write_note("a.md".into(), "five".into(), Some("four".into())).unwrap());
+        let v = history("a.md".into()).unwrap();
+        assert_eq!(v.len(), 2, "the earlier version stays too");
+        assert_eq!(read_version("a.md".into(), v[0].id.clone()).unwrap(), "from an agent");
         rename("a.md".into(), "b".into()).unwrap();
-        assert_eq!(history("b.md".into()).unwrap().len(), 1);
+        assert_eq!(history("b.md".into()).unwrap().len(), 2);
         assert!(read_version("b.md".into(), "../../x".into()).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -618,7 +634,7 @@ mod tests {
         let p = create_note("Sketches".into(), Some(true)).unwrap();
         let s1 = r#"{"type":"excalidraw","elements":[{"id":"1","isDeleted":false},{"id":"2","isDeleted":true}]}"#;
         let s2 = r#"{"type":"excalidraw","elements":[{"id":"1","isDeleted":false},{"id":"3","isDeleted":false}]}"#;
-        write_note(p.clone(), s1.into()).unwrap();
+        write_note(p.clone(), s1.into(), None).unwrap();
         let v = history(p.clone()).unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].words, 0);

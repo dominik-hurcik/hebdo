@@ -4,6 +4,7 @@ import UIKit
 struct NoteEditorView: View {
     @EnvironmentObject private var store: NoteStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     let initialPath: String
     let draftTemplate: String?
@@ -13,6 +14,9 @@ struct NoteEditorView: View {
     @State private var titleText: String
     @State private var blocks: [NoteBlock] = []
     @State private var lastSavedMd: String = ""
+    @State private var lastDisk: String?     // the file's text as last read or written, nil before a draft is saved
+    @State private var eol = "\n"            // the file's line ending
+    @State private var loadFailed = false    // the file is there but could not be read
     @State private var isDraft: Bool
     @State private var saveTask: Task<Void, Never>?
     @State private var focusedBlockID: UUID?
@@ -59,15 +63,19 @@ struct NoteEditorView: View {
                             .padding(.bottom, 10)
                     }
 
-                    ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, _ in
-                        blockRow(at: idx)
-                    }
+                    if loadFailed {
+                        loadFailedNotice
+                    } else {
+                        ForEach(Array(blocks.enumerated()), id: \.element.id) { idx, _ in
+                            blockRow(at: idx)
+                        }
 
-                    // Tap empty space below blocks to continue writing
-                    Color.clear
-                        .frame(height: 180)
-                        .contentShape(Rectangle())
-                        .onTapGesture { appendOrFocusLast() }
+                        // Tap empty space below blocks to continue writing
+                        Color.clear
+                            .frame(height: 180)
+                            .contentShape(Rectangle())
+                            .onTapGesture { appendOrFocusLast() }
+                    }
                 }
                 .padding(.horizontal, 22)
                 .padding(.top, 16)
@@ -103,6 +111,26 @@ struct NoteEditorView: View {
         }
         .onAppear { loadNote() }
         .onDisappear { flushSave() }
+        // Back in front: show edits made on other devices. Leaving: save now.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { reloadIfChanged() } else { flushSave() }
+        }
+        .onChange(of: store.changes) { _, _ in reloadIfChanged() }
+    }
+
+    private var loadFailedNotice: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("This note could not be loaded.")
+                .font(.system(size: 17, weight: .semibold, design: .serif))
+                .foregroundStyle(HebdoTheme.text)
+            Text("It may still be downloading from iCloud. Nothing was changed.")
+                .font(.system(size: 15, design: .serif))
+                .foregroundStyle(HebdoTheme.muted)
+            Button("Try again") { loadNote() }
+                .font(.system(size: 15, weight: .semibold, design: .serif))
+                .foregroundStyle(HebdoTheme.accent)
+        }
+        .padding(.top, 8)
     }
 
     // MARK: - Block Rendering
@@ -200,6 +228,21 @@ struct NoteEditorView: View {
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 8).fill(HebdoTheme.codeBg))
             .padding(.vertical, 4)
+
+        case .table:
+            // Shown and edited as Markdown lines. The Mac app draws the grid.
+            blockEditor(
+                at: idx,
+                placeholder: "| A | B |",
+                font: HebdoFonts.mono(size: 13),
+                isCode: true
+            )
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 8).fill(HebdoTheme.codeBg))
+            .padding(.vertical, 4)
+            .contextMenu {
+                Button("Delete table", role: .destructive) { deleteBlock(at: idx) }
+            }
 
         case .callout:
             HStack(alignment: .top, spacing: 10) {
@@ -337,8 +380,8 @@ struct NoteEditorView: View {
     }
 
     private func handleTextChange(at idx: Int, newVal: String) {
-        // Multi-line paste into a non-code block: split cleanly into blocks
-        if blocks[idx].type != .code, newVal.contains("\n") {
+        // Multi-line paste into a one-line block: split cleanly into blocks. A callout keeps its lines.
+        if !blocks[idx].type.isMultiline, blocks[idx].type != .callout, newVal.contains("\n") {
             let lines = newVal.replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n")
                 .components(separatedBy: "\n")
@@ -430,7 +473,7 @@ struct NoteEditorView: View {
 
         // 2. Strip block formatting (checkbox, bullet, heading, quote, callout, empty code) -> plain paragraph
         if cur.type != .p {
-            if cur.type == .code && !cur.text.isEmpty { return }
+            if cur.type.isMultiline && !cur.text.isEmpty { return }
             blocks[idx].type = .p
             blocks[idx].checked = false
             focus(blocks[idx].id, cursor: 0)
@@ -533,18 +576,36 @@ struct NoteEditorView: View {
     // MARK: - Load / Save / Rename
 
     private func loadNote() {
+        loadFailed = false
         if let template = draftTemplate, !store.exists(currentPath) {
-            let parsed = MarkdownBlocks.parse(template)
-            blocks = parsed
-            lastSavedMd = MarkdownBlocks.serialize(parsed)
+            show(template)
+            lastDisk = nil
             isDraft = true
-        } else {
-            let loaded = store.readNote(at: currentPath)
-            let parsed = MarkdownBlocks.parse(loaded)
-            blocks = parsed
-            lastSavedMd = MarkdownBlocks.serialize(parsed)
+        } else if let loaded = store.readNote(at: currentPath) {
+            show(loaded)
             isDraft = false
+        } else {
+            // Never show a note we could not read as empty: typing would save over the real one.
+            loadFailed = true
         }
+    }
+
+    private func show(_ md: String) {
+        eol = md.contains("\r\n") ? "\r\n" : "\n"
+        blocks = MarkdownBlocks.parse(md)
+        lastSavedMd = MarkdownBlocks.serialize(blocks)
+        lastDisk = md
+        focusedBlockID = nil
+    }
+
+    /// Shows the file again when it changed on disk and nothing here waits to be saved.
+    private func reloadIfChanged() {
+        guard store.exists(currentPath), let disk = store.readNote(at: currentPath) else { return }
+        if loadFailed { loadNote(); return }
+        // Unsaved typing stays. flushSave keeps the other version beside the note.
+        guard disk != lastDisk, MarkdownBlocks.serialize(blocks) == lastSavedMd else { return }
+        show(disk)
+        isDraft = false
     }
 
     private func scheduleSave() {
@@ -559,10 +620,19 @@ struct NoteEditorView: View {
     private func flushSave() {
         saveTask?.cancel()
         saveTask = nil
+        guard !loadFailed else { return }
         let md = MarkdownBlocks.serialize(blocks)
         if md == lastSavedMd { return }
-        store.writeNote(at: currentPath, content: md)
+        let text = eol == "\n" ? md : md.replacingOccurrences(of: "\n", with: eol)
+        // The file changed since we read it (another device, a sync). This save replaces that
+        // text, so it is kept as a note of its own first.
+        if store.exists(currentPath), let disk = store.readNote(at: currentPath), disk != lastDisk, disk != text,
+           !disk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            store.keepOtherVersion(of: currentPath, content: disk)
+        }
+        guard store.writeNote(at: currentPath, content: text) else { return } // tried again on the next edit
         lastSavedMd = md
+        lastDisk = text
         isDraft = false
     }
 
