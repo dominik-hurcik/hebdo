@@ -92,12 +92,12 @@ function remapPageViews(from, to) {
 const base = p => p.split('/').pop().replace(/\.md$/, '');
 const dirOf = p => p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
 const content = b => b.querySelector('.content');
-function toast(msg) {
+function toast(msg, ms = 2600) {
   const t = $('#toast');
   t.textContent = String(msg);
   t.hidden = false;
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => (t.hidden = true), 2600);
+  toast.t = setTimeout(() => (t.hidden = true), ms);
 }
 // Every disk operation runs in order, so saves, renames and reloads never interleave.
 function enqueue(fn) {
@@ -154,30 +154,42 @@ function wrap(t, m) {
   const lead = t.match(/^\s*/)[0], trail = t.match(/\s*$/)[0];
   return lead + m + t.trim() + m + trail;
 }
-function htmlToMd(node) {
+// `lines` keeps line breaks (callouts). Everywhere else a block's text is one line.
+function htmlToMd(node, lines) {
   let s = '';
   for (const n of node.childNodes) {
-    if (n.nodeType === 3) { s += n.nodeValue.replace(/ /g, ' ').replace(/\n/g, ' '); continue; }
+    if (n.nodeType === 3) { s += n.nodeValue.replace(/ /g, ' ').replace(/\n/g, lines ? '\n' : ' '); continue; }
     if (n.nodeType !== 1) continue;
     const tag = n.nodeName;
-    if (tag === 'BR') { s += ' '; continue; }
+    if (tag === 'BR') { s += lines ? '\n' : ' '; continue; }
     if (tag === 'CODE') { s += n.textContent ? '`' + n.textContent + '`' : ''; continue; }
-    const inner = htmlToMd(n);
+    const inner = htmlToMd(n, lines);
     if (tag === 'B' || tag === 'STRONG') s += wrap(inner, '**');
     else if (tag === 'I' || tag === 'EM') s += wrap(inner, '*');
     else if (tag === 'S' || tag === 'STRIKE' || tag === 'DEL') s += wrap(inner, '~~');
-    else if (tag === 'A') s += inner ? `[${inner}](${n.getAttribute('href') || ''})` : '';
-    else if (tag === 'DIV' || tag === 'P') s += (s ? ' ' : '') + inner;
+    else if (tag === 'A') {
+      const href = n.getAttribute('href') || n.dataset.href;
+      s += inner && href ? `[${inner}](${href})` : inner;
+    }
+    else if (tag === 'DIV' || tag === 'P') s += (s ? (lines ? '\n' : ' ') : '') + inner;
     else s += inner;
   }
   return s;
 }
 
 // ---------- blocks ----------
+// Web links open with ⌘+Click. Any other target only shows where it points.
+function linkTitles(el) {
+  el.querySelectorAll('a').forEach(a => {
+    const href = a.getAttribute('href');
+    a.title = href ? keys('⌘+Click to open ') + href : a.dataset.href || '';
+  });
+}
 function makeBlock(b) {
   const el = document.createElement('div');
   el.className = 'block';
   el.dataset.type = b.type;
+  if (b.orig) el._orig = b.orig; // how the block stood in the file, see md.js
   const indent = LIST.has(b.type) ? b.indent || 0 : 0;
   el.dataset.indent = indent;
   el.style.marginLeft = indent * 26 + 'px';
@@ -200,7 +212,7 @@ function makeBlock(b) {
     c.className = 'content';
     c.contentEditable = 'true';
     c.innerHTML = MD.inlineToHtml(b.text || '');
-    c.querySelectorAll('a[href]').forEach(a => { a.title = keys('⌘+Click to open ') + a.getAttribute('href'); });
+    linkTitles(c);
     el.append(c);
   } else if (b.type === 'code') {
     el.innerHTML = '<div class="code-bar"><input class="lang" placeholder="language" spellcheck="false" list="lang-list"><button class="copy" tabindex="-1">Copy</button></div>' +
@@ -224,7 +236,7 @@ function makeBlock(b) {
         cell.className = 'cell';
         cell.contentEditable = 'true';
         cell.innerHTML = MD.inlineToHtml(c);
-        cell.querySelectorAll('a[href]').forEach(a => { a.title = keys('⌘+Click to open ') + a.getAttribute('href'); });
+        linkTitles(cell);
         tr.append(cell);
       });
     });
@@ -263,14 +275,15 @@ function highlight(block) {
 
 function readBlock(el) {
   const type = el.dataset.type, indent = +el.dataset.indent || 0;
+  let out = { type };
   if (TEXT.has(type)) {
-    const out = { type, indent, text: htmlToMd(content(el)).trim(), checked: el.querySelector('.check')?.checked };
+    const text = htmlToMd(content(el), type === 'callout').replace(/[ \t]+$/gm, '').trim();
+    out = { type, indent, text, checked: el.querySelector('.check')?.checked };
     if (type === 'callout') out.kind = el.dataset.kind || 'NOTE';
-    return out;
-  }
-  if (type === 'code') return { type, lang: el.querySelector('.lang').value.trim(), text: content(el).innerText.replace(/\n$/, '') };
-  if (type === 'table') return { type, rows: [...el.querySelectorAll('tr')].map(tr => [...tr.cells].map(c => htmlToMd(c).trim())) };
-  return { type };
+  } else if (type === 'code') out = { type, lang: el.querySelector('.lang').value.trim(), text: content(el).innerText.replace(/\n$/, '') };
+  else if (type === 'table') out = { type, rows: [...el.querySelectorAll('tr')].map(tr => [...tr.cells].map(c => htmlToMd(c).trim())) };
+  if (el._orig) out.orig = el._orig;
+  return out;
 }
 
 function focusBlock(b, where) {
@@ -289,7 +302,9 @@ function renumber() {
     const t = b.dataset.type, lvl = +b.dataset.indent || 0;
     if (t === 'ol') {
       counters.length = lvl + 1;
-      b.dataset.num = counters[lvl] = (counters[lvl] || 0) + 1;
+      // A list that began at another number in the file still begins there.
+      const o = b._orig, start = o && o.type === 'ol' && o.first ? o.n : 1;
+      b.dataset.num = counters[lvl] = counters[lvl] == null ? start : counters[lvl] + 1;
     } else if (!LIST.has(t)) counters.length = 0;
   }
 }
@@ -303,24 +318,24 @@ function changed() {
 // Replace a block with one of another type; returns the new block.
 function setType(block, type, caret = 0) {
   const old = readBlock(block);
+  const flat = (old.text || '').replace(/\n/g, ' '); // only code and callouts hold several lines
   let nb;
   if (type === 'divider') {
     nb = makeBlock({ type });
-    const after = makeBlock({ type: 'p', text: old.text || '' });
+    const after = makeBlock({ type: 'p', text: flat });
     block.replaceWith(nb, after);
     focusBlock(after, 0);
   } else if (type === 'table') {
     nb = makeBlock({ type });
     block.replaceWith(nb);
-    if (old.text) nb.before(makeBlock({ type: 'p', text: old.text }));
+    if (old.text) nb.before(makeBlock({ type: 'p', text: flat }));
     focusBlock(nb, 0);
   } else if (type === 'code') {
     nb = makeBlock({ type, text: old.type === 'table' ? '' : old.text || '' });
     block.replaceWith(nb);
     placeCaret(content(nb), 'end');
   } else {
-    const text = old.type === 'code' ? (old.text || '').replace(/\n/g, ' ') : old.text || '';
-    nb = makeBlock({ type, text, indent: old.indent, checked: false });
+    nb = makeBlock({ type, text: type === 'callout' ? old.text || '' : flat, indent: old.indent, checked: false });
     block.replaceWith(nb);
     placeCaret(content(nb), caret);
   }
@@ -431,7 +446,7 @@ function tableOp(block, op, cell) {
   if (op === 'col+') rows.forEach(r => r.splice(ci + 1, 0, ''));
   if (op === 'row-' && rows.length > 1) rows.splice(ri, 1);
   if (op === 'col-' && rows[0].length > 1) rows.forEach(r => r.splice(ci, 1));
-  const nb = makeBlock({ type: 'table', rows });
+  const nb = makeBlock({ type: 'table', rows, orig: block._orig });
   block.replaceWith(nb);
   const t = nb.querySelector('table');
   const r2 = Math.min(op === 'row+' ? ri + 1 : ri, t.rows.length - 1);
@@ -853,8 +868,8 @@ editor.addEventListener('paste', e => {
     document.execCommand('insertText', false, plain ? text : text.replace(/\s*\n\s*/g, ' '));
     return;
   }
-  // Multi-line plain text: treat it as Markdown.
-  insertBlocks(block, MD.parse(text));
+  // Multi-line plain text: treat it as Markdown. It is new here, so it is written the usual way.
+  insertBlocks(block, MD.parse(text).map(({ orig, ...b }) => b));
 });
 
 // Click on the empty area below the blocks: continue writing at the end.
@@ -914,7 +929,11 @@ function renameCurrent() {
 }
 
 // ---------- notes ----------
-function serializeDoc() { return MD.serialize([...editor.children].map(readBlock)); }
+let eol = '\n'; // line ending of the open page
+function serializeDoc() {
+  const md = MD.serialize([...editor.children].map(readBlock));
+  return eol === '\n' ? md : md.replace(/\n/g, eol);
+}
 function scheduleSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, 400);
@@ -927,8 +946,11 @@ function save() {
     const md = serializeDoc();
     if (md === lastSaved) return;
     const wasDraft = draftNote;
-    await invoke('write_note', { path: current, content: md });
+    // `base` is the text last seen on disk. If the file says something else by now (an agent
+    // or a sync wrote it in the last moments), the backend keeps that version in page history.
+    const outside = await invoke('write_note', { path: current, content: md, base: lastSaved });
     lastSaved = md;
+    if (outside) toast('This page was also changed outside Hebdo. That version is in Page history.', 9000);
     if (wasDraft) {
       draftNote = false;
       store.set('last', current);
@@ -983,7 +1005,11 @@ function undo(step) {
 }
 
 function render(md) {
+  eol = md.includes('\r\n') ? '\r\n' : '\n';
   editor.replaceChildren(...MD.parse(md).map(makeBlock));
+  // What the editor reads back from a block right now is that block unchanged. While it
+  // still reads the same at save time, the block is written exactly as it stood in the file.
+  for (const el of editor.children) el._orig = { ...el._orig, key: MD.key(readBlock(el)) };
   if (!editor.children.length) editor.append(makeBlock({ type: 'p' }));
   renumber();
 }
@@ -1019,9 +1045,9 @@ async function openNote(path, { focusTitle = false } = {}) {
   store.set('last', path);
   titleEl.textContent = base(path);
   showCrumbs();
+  $('#page').hidden = false; // shown before render: code blocks read their text through layout
   render(md);
   snapshot();
-  $('#page').hidden = false;
   $('#main').scrollTop = 0;
   expandTo(path);
   markActive();
@@ -1751,10 +1777,10 @@ async function openCalendarNote(d = new Date()) {
   applyPageView();
   titleEl.textContent = base(note.path);
   showCrumbs();
+  $('#page').hidden = false;
   render(normalized);
   histories.delete(note.path);
   snapshot();
-  $('#page').hidden = false;
   $('#main').scrollTop = 0;
   markActive();
   const todo = editor.querySelector('.block[data-type="todo"]');

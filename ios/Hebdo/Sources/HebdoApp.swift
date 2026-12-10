@@ -30,6 +30,29 @@ struct HebdoApp: App {
                 .environmentObject(store)
                 .preferredColorScheme(theme.colorScheme)
                 .tint(HebdoTheme.text)
+                .alert("Hebdo", isPresented: Binding(
+                    get: { store.errorMessage != nil },
+                    set: { if !$0 { store.errorMessage = nil } }
+                )) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(store.errorMessage ?? "")
+                }
+                .confirmationDialog(
+                    "Delete “\(store.pendingDelete?.name ?? "")”?",
+                    isPresented: Binding(
+                        get: { store.pendingDelete != nil },
+                        set: { if !$0 { store.pendingDelete = nil } }
+                    ),
+                    titleVisibility: .visible,
+                    presenting: store.pendingDelete
+                ) { node in
+                    Button("Delete", role: .destructive) { store.deleteItem(at: node.path) }
+                } message: { node in
+                    Text(node.isDir
+                        ? "This deletes the folder and the \(node.fileCount) \(node.fileCount == 1 ? "item" : "items") in it."
+                        : "This deletes the note.")
+                }
         }
     }
 }

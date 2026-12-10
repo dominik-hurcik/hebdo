@@ -59,7 +59,7 @@ Most note apps ship a full browser engine, sync servers and a database. Hebdo do
 - Light and dark themes, custom notes folder picker, and a choice of fonts for the menus, the page and code.
 - Autosave on every change, written atomically so a crash can't corrupt a note.
 - Undo and redo for every change on a page, including deleted blocks, table edits and changes made by an AI agent.
-- Page history. Right-click a page and choose **Page history** to restore an older version. A copy is kept every 10 minutes while you edit, in `.hebdo/history` inside your notes folder.
+- Page history. Right-click a page and choose **Page history** to restore an older version. A copy is kept every 10 minutes while you edit, in `.hebdo/history` inside your notes folder. If an agent changes a page in the same moment you type, the agent's version is kept there too.
 - Linked folders. Right-click the sidebar and choose **Link folder from disk** to show a folder from anywhere on your computer. Its pages open, save and search like your own. Hebdo adds a symlink (a junction on Windows) in your notes folder and never moves the files. **Unlink folder** removes only the link.
 
 <table>
@@ -202,6 +202,7 @@ cd sketch && npm ci && npm run build
 cargo test
 node tests/md.test.js
 node tests/view.test.js
+swiftc ios/Hebdo/Sources/MarkdownBlocks.swift tests/ios-md/main.swift -o /tmp/ios-md && /tmp/ios-md
 ```
 
 ### Releases

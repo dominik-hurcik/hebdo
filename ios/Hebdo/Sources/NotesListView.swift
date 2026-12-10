@@ -162,9 +162,8 @@ private struct NodeRowsView: View {
             }
         }
         .onDelete { offsets in
-            for idx in offsets {
-                store.deleteItem(at: nodes[idx].path)
-            }
+            // The app root asks before anything is deleted.
+            if let idx = offsets.first { store.pendingDelete = nodes[idx] }
         }
     }
 }
