@@ -51,7 +51,6 @@ assert.strictEqual(MD.serialize(blocks), doc, 'round trip must be lossless');
 assert.strictEqual(MD.serialize(blocks.map(({ orig, ...b }) => b)), doc);
 
 // A page that is opened and saved without an edit comes back byte for byte, whoever wrote it.
-// The iOS parser must pass the same samples: tests/ios-md/main.swift.
 const asWritten = require('./as-written.json');
 for (const src of asWritten) assert.strictEqual(MD.serialize(MD.parse(src)), src);
 

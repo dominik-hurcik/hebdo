@@ -5,8 +5,8 @@
 <h1 align="center">Hebdo</h1>
 
 <p align="center">
-  A fast, open source note-taking app for macOS and iOS, built with Rust, Tauri, and SwiftUI.<br>
-  Your notes are plain Markdown files synced automatically via iCloud Drive — no servers, no logins.
+  A fast, open source note-taking app for macOS, built with Rust and Tauri.<br>
+  Your notes are plain Markdown files on disk — no servers, no logins.
 </p>
 
 <p align="center">
@@ -15,8 +15,8 @@
 
 <p align="center">
   <a href="https://github.com/dominik-hurcik/hebdo/releases/latest"><img src="https://img.shields.io/github/v/release/dominik-hurcik/hebdo?label=download&cacheSeconds=3600" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%2011%2B%20%7C%20iOS%2017%2B-lightgrey" alt="macOS 11+ and iOS 17+">
-  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20SwiftUI-orange" alt="Built with Rust and SwiftUI">
+  <img src="https://img.shields.io/badge/platform-macOS%2011%2B-lightgrey" alt="macOS 11+">
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri-orange" alt="Built with Rust and Tauri">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
@@ -75,7 +75,7 @@ Most note apps ship a full browser engine, sync servers and a database. Hebdo do
 
 ## Install
 
-Hebdo runs on **macOS 11+** (Apple Silicon and Intel) and **iOS 17+** (native SwiftUI companion in `ios/`).
+Hebdo runs on **macOS 11+** (Apple Silicon and Intel).
 
 ### macOS
 
@@ -94,16 +94,6 @@ The script downloads the latest signed & notarized release, copies `Hebdo.app` i
 1. Download `Hebdo.dmg` from the [latest release](https://github.com/dominik-hurcik/hebdo/releases/latest).
 2. Open it and drag Hebdo into Applications.
 3. Open Hebdo — it is signed and notarized by Apple, so it opens without any Gatekeeper warning.
-
-### iOS (iPhone & iPad)
-
-The native SwiftUI companion app lives in [`ios/`](ios/). It syncs automatically with Hebdo for Mac over **iCloud Drive / Hebdo** — zero servers, zero logins:
-
-```sh
-cd ios && xcodegen generate && open Hebdo.xcodeproj
-```
-
-Select your iPhone in Xcode and press **⌘R**.
 
 ### Build from source
 
@@ -202,7 +192,6 @@ cd sketch && npm ci && npm run build
 cargo test
 node tests/md.test.js
 node tests/view.test.js
-swiftc ios/Hebdo/Sources/MarkdownBlocks.swift tests/ios-md/main.swift -o /tmp/ios-md && /tmp/ios-md
 ```
 
 ### Releases
