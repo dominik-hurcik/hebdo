@@ -36,31 +36,34 @@
 
 Most note apps ship a full browser engine, sync servers and a database. Hebdo doesn't.
 
-- **7 MB app.** Tauri uses the web engine already in the system, WebKit on macOS and WebView2 on Windows, so there is no bundled Chromium.
+- **12 MB download.** Tauri uses WebKit, the web engine already in macOS, so there is no bundled Chromium.
 - **Rust for the app, plain JavaScript for the editor.** Rust runs the native window and all file access: saving, renaming, moving, Trash and search. The note editor is plain JavaScript and CSS with no framework. Sketches use Excalidraw, which loads only when you open one.
-- **No database, no account, no network.** Every page is a `.md` file in `~/Documents/Hebdo` (or any folder you choose in Settings). Folders in the sidebar are real folders on disk.
+- **No database, no account, no tracking.** Hebdo goes online only if you ask it to check for updates, or if you embed a web page in a sketch. Every page is a `.md` file in `~/Documents/Hebdo` (or any folder you choose in Settings). Folders in the sidebar are real folders on disk.
 - **Your files stay readable.** Open them in any editor, put them in Git, or sync them with iCloud Drive or Dropbox.
 
 ## Features
 
 - Type `/` for headings, bulleted, numbered and to-do lists, tables, code blocks, quotes, callouts and dividers.
-- Markdown shortcuts as you type: `# `, `- `, `1. `, `[] `, `> `, three backticks, `---`.
-- Syntax highlighting for 37 languages, with automatic language detection.
+- Markdown shortcuts as you type: `# `, `- `, `1. `, `[] `, `> `, three backticks, `---`. `**bold**`, `*italic*`, `` `code` ``, `~~strike~~` and `[text](address)` turn into formatting when you type the next space.
+- Images. Paste one, drop it on the page, or type `/image`. Hebdo stores it in `Attachments` in your notes folder and links it with normal Markdown. Images on the web show as a link, so opening a page never loads anything from the internet.
+- Links between pages. Type `[[` and pick a page. ⌘+Click opens it, or creates it if it does not exist yet. Renaming a page does not change the links to it.
+- Syntax highlighting for 36 languages, with automatic language detection.
 - Paste formatted text from Claude, web pages and other apps. Tables, headings, lists and code keep their structure.
-- Folders and pages in a sidebar. Drag to move, right-click to rename, deleted items go to the Trash or Recycle Bin.
-- Built-in mini-calendar pinned to the bottom-left of the sidebar. Press ⌘T or click any day to open a daily note in `Journal/` (or switch to Weekly notes in Settings). Empty days stay in-memory drafts until you type, so browsing never creates clutter.
-- Search across titles and page text with ⌘K, and find inside the open page with ⌘F.
-- ⌘+Click any link to open it in your browser.
+- Folders and pages in a sidebar. Drag to move, right-click to rename, deleted items go to the Trash.
+- Built-in mini-calendar pinned to the bottom-left of the sidebar. Press ⌘T or click any day to open a daily note in `Journal/`, or click a week number for a weekly note. Today's new note starts with the to-dos you left open in the last one. You can turn that off in Settings. Empty days stay in-memory drafts until you type, so browsing never creates clutter.
+- Search across titles and page text with ⌘K, which lists your recent pages first, and find inside the open page with ⌘F.
+- ⌘+Click any link or web address to open it in your browser. Paste an address over selected text to link it.
 - Sketches: a whiteboard for brainstorming and presenting, powered by [Excalidraw](https://github.com/excalidraw/excalidraw). Shapes, arrows, freehand drawing, text and images, saved as `.excalidraw` files you can also open on excalidraw.com.
 - Present mode with ⇧⌘F: full screen without the sidebar, for a page or a sketch.
 - Export a page as PDF with ⇧⌘E, or right-click it and choose **Export as PDF**. The PDF is always in light colors.
 - Drag across blocks to select several, then copy them as Markdown, cut or delete.
 - A top-right View menu with full width and 100%, 90%, 80%, or 70% page zoom, remembered per note on this computer.
 - Light and dark themes, custom notes folder picker, and a choice of fonts for the menus, the page and code.
-- Autosave on every change, written atomically so a crash can't corrupt a note.
+- Autosave on every change, written atomically so a crash can't corrupt a note. If a save fails, Hebdo keeps your text and tries again.
+- Optional update check, off by default. It asks GitHub for the latest version number and sends nothing about you or your notes.
 - Undo and redo for every change on a page, including deleted blocks, table edits and changes made by an AI agent.
 - Page history. Right-click a page and choose **Page history** to restore an older version. A copy is kept every 10 minutes while you edit, in `.hebdo/history` inside your notes folder. If an agent changes a page in the same moment you type, the agent's version is kept there too.
-- Linked folders. Right-click the sidebar and choose **Link folder from disk** to show a folder from anywhere on your computer. Its pages open, save and search like your own. Hebdo adds a symlink (a junction on Windows) in your notes folder and never moves the files. **Unlink folder** removes only the link.
+- Linked folders. Right-click the sidebar and choose **Link folder from disk** to show a folder from anywhere on your computer. Its pages open, save and search like your own. Hebdo adds a symlink in your notes folder and never moves the files. It skips `node_modules` and build folders marked with `CACHEDIR.TAG`. **Unlink folder** removes only the link.
 
 <table>
   <tr>
@@ -101,8 +104,6 @@ See [Build from source](#build-from-source).
 
 ## Keyboard shortcuts
 
-On Windows, use Ctrl for ⌘, Shift for ⇧ and Alt for ⌥. For example, ⇧⌘N is Ctrl+Shift+N.
-
 | Action | Shortcut |
 | --- | --- |
 | Today's note (or This week) | ⌘T |
@@ -120,6 +121,10 @@ On Windows, use Ctrl for ⌘, Shift for ⇧ and Alt for ⌥. For example, ⇧⌘
 | Open link | ⌘+Click |
 | Indent or outdent a list item | Tab, ⇧Tab |
 | Move a block up or down | ⇧⌘↑, ⇧⌘↓ |
+| New line in a callout | Enter. Enter on an empty line leaves it |
+| Move in the sidebar or calendar | Tab to it, then the arrow keys and Enter |
+| Rename in the sidebar | F2 |
+| Weekly note from a calendar day | ⇧Enter |
 | Undo, redo | ⌘Z, ⇧⌘Z |
 | Select all blocks | ⌘A twice |
 | Leave a code block or table | Esc or ⌘Enter |
@@ -152,6 +157,8 @@ Pages are GitHub-flavored Markdown. The page title is the file name.
 | Divider | `---` |
 | Code | Fenced with three backticks and an optional language |
 | Table | GitHub-style pipe table |
+| Image | `![description](../Attachments/image.png)` on its own line |
+| Page link | `[[Page]]` or `[[Page\|label]]` |
 | Inline | `**bold**`, `*italic*`, `` `code` ``, `~~strike~~`, `[link](https://…)` |
 
 ## Build from source
@@ -162,11 +169,11 @@ You need [Rust](https://rustup.rs) and [Node.js](https://nodejs.org) (only for t
 git clone https://github.com/dominik-hurcik/hebdo.git
 cd hebdo
 cargo run                                  # run in development
-npx @tauri-apps/cli@2 build                # macOS: Hebdo.app and a .dmg. Windows: an installer.
-cp -R target/release/bundle/macos/Hebdo.app /Applications/   # macOS only
+npx @tauri-apps/cli@2 build                # Hebdo.app and a .dmg
+cp -R target/release/bundle/macos/Hebdo.app /Applications/
 ```
 
-An app you build yourself opens without any Gatekeeper or SmartScreen warning. On Windows the installer is in `target/release/bundle/nsis`.
+An app you build yourself opens without any Gatekeeper warning.
 
 ### Project layout
 
@@ -176,7 +183,7 @@ ui/app.js       Editor, sidebar, slash menu, search, settings
 ui/md.js        Markdown parser and serializer
 ui/style.css    Themes and layout
 sketch/         Excalidraw wrapper, bundled into ui/sketch
-tests/          Markdown round-trip and view tests
+tests/          Markdown, calendar and view tests, and editor tests in tests/ui
 docs/           GitHub Pages site for hebdo.app
 ```
 
@@ -192,14 +199,18 @@ cd sketch && npm ci && npm run build
 cargo test
 node tests/md.test.js
 node tests/view.test.js
+node tests/cal.test.js
+(cd tests/ui && npm ci && npx playwright install webkit && npm test)   # the editor in WebKit
 ```
+
+GitHub runs the same tests on every pull request.
 
 ### Releases
 
-Push a version tag and GitHub Actions builds universal macOS + Windows releases and publishes them:
+Push a version tag and GitHub Actions builds, signs and notarizes a universal macOS release and publishes it:
 
 ```sh
-git tag v0.7.0 && git push origin v0.7.0
+git tag v0.9.0 && git push origin v0.9.0
 ```
 
 ## Contributing

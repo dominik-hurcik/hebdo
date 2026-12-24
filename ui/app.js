@@ -20,11 +20,15 @@ const ITEMS = [
   { type: 'quote', label: 'Quote', hint: '>', keys: 'quote blockquote' },
   { type: 'callout', label: 'Callout', hint: '', keys: 'callout note info box' },
   { type: 'divider', label: 'Divider', hint: '---', keys: 'divider line hr separator' },
+  { type: 'image', label: 'Image…', hint: '', keys: 'image picture photo screenshot' },
 ];
 const SHORTCUTS = [[/^#\s/, 'h1'], [/^##\s/, 'h2'], [/^###\s/, 'h3'], [/^[-*+]\s/, 'ul'], [/^1[.)]\s/, 'ol'], [/^\[\s?\]\s/, 'todo'], [/^>\s/, 'quote']];
 
 // Shortcut labels are written Mac style (⌘N). On Windows they read Ctrl+N, and the handlers accept Ctrl.
 const IS_WIN = navigator.userAgent.includes('Windows');
+const hasMod = e => IS_WIN ? e.ctrlKey : e.metaKey;
+const MAC_LINE_KEYS = { p: 'ArrowUp', n: 'ArrowDown' };
+const lineKey = e => !IS_WIN && e.ctrlKey && !e.metaKey && !e.altKey && MAC_LINE_KEYS[e.key] || e.key;
 const MOD_NAMES = { '⌘': 'Ctrl', '⌥': 'Alt', '⇧': 'Shift' };
 const keys = s => IS_WIN
   ? s.replace(/([⌘⌥⇧]+)(\S)/g, (_, m, k) => Object.keys(MOD_NAMES).filter(c => m.includes(c)).map(c => MOD_NAMES[c]).join('+') + '+' + k)
@@ -45,6 +49,8 @@ let selectedDir = '';
 let rootDir = '';
 let treeJson = '';
 let queue = Promise.resolve();
+let pageList = [];
+const unsaved = new Map();
 const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
@@ -90,6 +96,7 @@ function remapPageViews(from, to) {
 
 // ---------- helpers ----------
 const base = p => p.split('/').pop().replace(/\.md$/, '');
+const nameOf = p => base(p).replace(/\.excalidraw$/, '');
 const dirOf = p => p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
 const content = b => b.querySelector('.content');
 function toast(msg, ms = 2600) {
@@ -168,6 +175,13 @@ function htmlToMd(node, lines) {
     else if (tag === 'I' || tag === 'EM') s += wrap(inner, '*');
     else if (tag === 'S' || tag === 'STRIKE' || tag === 'DEL') s += wrap(inner, '~~');
     else if (tag === 'A') {
+      if (n.hasAttribute('data-bare')) { s += inner; continue; }
+      const page = n.dataset.page;
+      if (page) {
+        const label = n.textContent.replace(/[[\]|\n]/g, ' ').trim();
+        s += !label ? '' : label === page ? `[[${page}]]` : `[[${page}|${label}]]`;
+        continue;
+      }
       const href = n.getAttribute('href') || n.dataset.href;
       s += inner && href ? `[${inner}](${href})` : inner;
     }
@@ -178,12 +192,100 @@ function htmlToMd(node, lines) {
 }
 
 // ---------- blocks ----------
-// Web links open with ⌘+Click. Any other target only shows where it points.
 function linkTitles(el) {
   el.querySelectorAll('a').forEach(a => {
-    const href = a.getAttribute('href');
-    a.title = href ? keys('⌘+Click to open ') + href : a.dataset.href || '';
+    const opens = a.getAttribute('href') || a.dataset.page;
+    a.title = opens ? keys('⌘+Click to open ') + opens : a.dataset.href || '';
   });
+}
+
+const isWeb = target => /^(https?:|mailto:)/i.test(target);
+function decodePath(target) {
+  try { return decodeURIComponent(target); } catch { return target; }
+}
+function pathFrom(dir, target) {
+  const out = target.startsWith('/') || !dir ? [] : dir.split('/');
+  for (const part of decodePath(target).split('/')) {
+    if (part === '..') { if (!out.length) return null; out.pop(); }
+    else if (part && part !== '.') out.push(part);
+  }
+  return out.join('/') || null;
+}
+function findPage(target, isRelative = false) {
+  const dir = dirOf(current || '');
+  const name = target.split('#')[0].trim().replace(/\.md$/i, '').toLowerCase();
+  if (!name) return null;
+  const isAt = path => p => p.path.toLowerCase() === path || p.path.toLowerCase() === path + '.md';
+  const near = pathFrom(dir, name);
+  const titled = pageList.filter(p => p.title.toLowerCase() === name);
+  const nearby = near && pageList.find(isAt(near.toLowerCase())), fromTop = pageList.find(isAt(name));
+  const found = name.includes('/') && !isRelative ? fromTop || nearby : nearby || fromTop;
+  return (found || titled[0])?.path || null;
+}
+async function openPageLink(target) {
+  const found = findPage(target);
+  if (found) return openNote(found);
+  const name = target.split('#')[0].trim().replace(/\.md$/i, '').replace(/[\\:*?"<>|]/g, '-');
+  if (!name) return;
+  const dir = dirOf(current || '');
+  await flush();
+  try {
+    const path = await invoke('open_or_create_note', { path: (name.includes('/') || !dir ? '' : dir + '/') + name + '.md', template: '' });
+    await refreshTree(true);
+    await openNote(path);
+  } catch (err) { toast(err); }
+}
+
+const IMAGE_EXT = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/svg+xml': 'svg',
+  'image/avif': 'avif', 'image/heic': 'heic', 'image/bmp': 'bmp', 'image/tiff': 'tiff' };
+const imageUrls = new Map();
+function forgetImages() {
+  for (const url of imageUrls.values()) URL.revokeObjectURL(url);
+  imageUrls.clear();
+}
+function imagePaths(src) {
+  const target = src.replace(/[?#].*$/, '');
+  const inRoot = target.replace(/^(\.{1,2}\/)+/, '');
+  return [...new Set([pathFrom(dirOf(current || ''), target), pathFrom('', inRoot)])].filter(Boolean);
+}
+async function showImage(el, src) {
+  const paths = imagePaths(src), img = el.querySelector('img');
+  const known = paths.find(p => imageUrls.has(p));
+  if (known) { img.src = imageUrls.get(known); return; }
+  const page = current;
+  for (const path of paths) {
+    try {
+      const bytes = await invoke('read_image', { path });
+      if (page !== current) return;
+      const ext = path.split('.').pop().toLowerCase();
+      const type = Object.keys(IMAGE_EXT).find(t => IMAGE_EXT[t] === ext) || 'image/' + ext;
+      if (!imageUrls.has(path)) imageUrls.set(path, URL.createObjectURL(new Blob([bytes], { type })));
+      img.src = imageUrls.get(path);
+      return;
+    } catch {}
+  }
+  img.replaceWith(Object.assign(document.createElement('span'), { className: 'image-note', textContent: 'Image not found: ' + src }));
+}
+const pickedImages = files => [...files || []].filter(f => IMAGE_EXT[f.type]);
+async function insertImages(block, files) {
+  const page = current;
+  if (!page) return;
+  for (const f of files) {
+    try {
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      const path = await invoke('save_image', bytes, { headers: { 'image-type': IMAGE_EXT[f.type] } });
+      if (page !== current) return toast('The image is in ' + path);
+      const up = '../'.repeat(dirOf(page) ? dirOf(page).split('/').length : 0);
+      const at = block.isConnected ? block : editor.lastElementChild;
+      insertBlocks(at, [{ type: 'image', text: `![](${up}${path})` }, ...(at.nextElementSibling ? [] : [{ type: 'p' }])]);
+      block = document.activeElement.closest('.block') || editor.lastElementChild;
+    } catch (err) { toast(err); }
+  }
+}
+function pickImage(block) {
+  const input = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*', multiple: true });
+  input.onchange = () => insertImages(block, pickedImages(input.files));
+  input.click();
 }
 function makeBlock(b) {
   const el = document.createElement('div');
@@ -251,6 +353,19 @@ function makeBlock(b) {
   } else if (b.type === 'divider') {
     el.tabIndex = 0;
     el.innerHTML = '<hr>';
+  } else if (b.type === 'image') {
+    el.tabIndex = 0;
+    el.dataset.md = b.text;
+    const { alt, src } = MD.imageParts(b.text);
+    if (isWeb(src)) {
+      const a = Object.assign(document.createElement('a'), { className: 'image-note', textContent: 'Image on the web: ' + (alt || src) });
+      a.setAttribute('href', src);
+      el.append(a);
+      linkTitles(el);
+    } else {
+      el.append(Object.assign(document.createElement('img'), { alt, draggable: false }));
+      showImage(el, src);
+    }
   }
   return el;
 }
@@ -282,13 +397,14 @@ function readBlock(el) {
     if (type === 'callout') out.kind = el.dataset.kind || 'NOTE';
   } else if (type === 'code') out = { type, lang: el.querySelector('.lang').value.trim(), text: content(el).innerText.replace(/\n$/, '') };
   else if (type === 'table') out = { type, rows: [...el.querySelectorAll('tr')].map(tr => [...tr.cells].map(c => htmlToMd(c).trim())) };
+  else if (type === 'image') out.text = el.dataset.md;
   if (el._orig) out.orig = el._orig;
   return out;
 }
 
 function focusBlock(b, where) {
   if (!b) return;
-  if (b.dataset.type === 'divider') return b.focus();
+  if (b.dataset.type === 'divider' || b.dataset.type === 'image') return b.focus();
   if (b.dataset.type === 'table') {
     const cells = b.querySelectorAll('.cell');
     return placeCaret(where === 'end' ? cells[cells.length - 1] : cells[0], where);
@@ -421,6 +537,69 @@ function backspaceAtStart(block) {
   changed();
 }
 
+function aroundCaret(c) {
+  const r = getSelection().getRangeAt(0), before = document.createRange(), after = document.createRange();
+  before.selectNodeContents(c);
+  before.setEnd(r.startContainer, r.startOffset);
+  after.selectNodeContents(c);
+  after.setStart(r.endContainer, r.endOffset);
+  return { before: htmlToMd(before.cloneContents(), true), after: htmlToMd(after.cloneContents(), true) };
+}
+
+function splitCallout(block) {
+  const c = content(block), { before, after } = aroundCaret(c);
+  const onEmptyLastLine = !after.trim() && before.endsWith('\n');
+  if (c.textContent.trim() && !onEmptyLastLine) return document.execCommand('insertLineBreak');
+  c.innerHTML = MD.inlineToHtml(readBlock(block).text);
+  linkTitles(c);
+  insertAfter(block, 'p');
+}
+
+function deleteAtEnd(block) {
+  const next = block.nextElementSibling, c = content(block);
+  if (!next) return;
+  const isEmptyText = block.dataset.type === 'p' && !c.textContent;
+  if (isEmptyText) {
+    block.remove();
+    focusBlock(next, 0);
+  } else if (TEXT.has(next.dataset.type) && next.dataset.type !== 'callout') {
+    const len = c.textContent.length;
+    if (c.lastChild?.nodeName === 'BR') c.lastChild.remove();
+    c.append(...content(next).childNodes);
+    next.remove();
+    placeCaret(c, len);
+  } else if (next.dataset.type === 'divider') next.remove();
+  else return focusBlock(next, 0);
+  renumber();
+  changed();
+}
+
+const TYPED_BEFORE = '(?:^|[^\\w*~`![])';
+const TYPED_CHUNKS = [
+  /\*\*[^*\s](?:[^*]*[^*\s])?\*\*/, /\*[^*\s](?:[^*]*[^*\s])?\*/, /_[^_\s](?:[^_]*[^_\s])?_/,
+  /~~[^~\s](?:[^~]*[^~\s])?~~/, /`[^`]+`/, /\[\[[^[\]]+\]\]/, /\[[^[\]]+\]\([^()\s]+\)/,
+].map(re => new RegExp(TYPED_BEFORE + '(' + re.source + ')([\\s.,;:!?)]?)$'));
+const TYPED_ADDRESS = /(?:^|[\s(])(https?:\/\/[^\s]+)(\s?)$/;
+function formatTyped(atEnd = false) {
+  const sel = getSelection(), node = sel.anchorNode, at = sel.anchorOffset;
+  if (!sel.isCollapsed || node?.nodeType !== 3 || node.parentElement.closest('a, code')) return;
+  const typed = node.data.slice(0, at);
+  const m = [...TYPED_CHUNKS, TYPED_ADDRESS].map(re => typed.match(re)).find(x => x && (atEnd || x[2]));
+  if (!m) return;
+  const holder = document.createElement('template');
+  holder.innerHTML = MD.inlineToHtml(m[1]);
+  if (!holder.content.firstElementChild) return;
+  linkTitles(holder.content);
+  const end = at - m[2].length, r = document.createRange();
+  r.setStart(node, end - m[1].length);
+  r.setEnd(node, end);
+  r.deleteContents();
+  const last = holder.content.lastChild;
+  r.insertNode(holder.content);
+  if (m[2]) sel.collapse(last.nextSibling, m[2].length);
+  else { r.setStartAfter(last); r.collapse(true); sel.removeAllRanges(); sel.addRange(r); }
+}
+
 function moveBlock(block, up) {
   const sib = up ? block.previousElementSibling : block.nextElementSibling;
   if (!sib) return;
@@ -459,18 +638,27 @@ function tableOp(block, op, cell) {
 const slashEl = $('#slash');
 let slash = null; // { block, el, start, items, index }
 
-function openSlash(block, el, start) {
-  slash = { block, el, start, items: ITEMS, index: 0 };
+function openSlash(block, el, start, trigger = '/') {
+  slash = { block, el, start, trigger, items: [], index: 0 };
   renderSlash();
 }
 function closeSlash() { slash = null; slashEl.hidden = true; }
+function pageItems(q) {
+  const shared = new Set();
+  const seen = new Set();
+  for (const p of pageList) { const t = p.title.toLowerCase(); seen.has(t) ? shared.add(t) : seen.add(t); }
+  return pageList
+    .filter(p => p.path !== current && !isSketch(p.path) && !/[[\]|]/.test(p.path) && p.title.toLowerCase().includes(q))
+    .slice(0, 20)
+    .map(p => ({ page: shared.has(p.title.toLowerCase()) ? p.path.replace(/\.md$/, '') : p.title, label: p.title, hint: dirOf(p.path) }));
+}
 function renderSlash() {
-  const q = slash.el.textContent.slice(slash.start + 1, caretOffset(slash.el)).toLowerCase().trim();
-  slash.items = ITEMS.filter(i => !q || i.label.toLowerCase().includes(q) || i.keys.includes(q));
+  const q = slash.el.textContent.slice(slash.start + slash.trigger.length, caretOffset(slash.el)).toLowerCase().trim();
+  slash.items = slash.trigger === '[[' ? pageItems(q) : ITEMS.filter(i => !q || i.label.toLowerCase().includes(q) || i.keys.includes(q));
   if (!slash.items.length) return closeSlash();
   slash.index = Math.min(slash.index, slash.items.length - 1);
   slashEl.innerHTML = slash.items.map((it, i) =>
-    `<div class="popup-item${i === slash.index ? ' sel' : ''}" data-i="${i}"><span>${it.label}</span><span class="hint">${it.hint}</span></div>`).join('');
+    `<div class="popup-item${i === slash.index ? ' sel' : ''}" data-i="${i}"><span>${MD.esc(it.label)}</span><span class="hint">${MD.esc(it.hint)}</span></div>`).join('');
   const r = getSelection().getRangeAt(0).getClientRects()[0] || slash.el.getBoundingClientRect();
   slashEl.hidden = false;
   const below = r.bottom + 6 + slashEl.offsetHeight < innerHeight;
@@ -479,12 +667,24 @@ function renderSlash() {
   slashEl.querySelector('.sel')?.scrollIntoView({ block: 'nearest' });
 }
 function applySlash(i) {
-  const { block, el, start } = slash;
+  const { block, el, start, trigger } = slash;
   const item = slash.items[i];
   const end = caretOffset(el);
   closeSlash();
-  rangeAt(el, start, Math.max(end, start + 1)).deleteContents();
+  const typed = rangeAt(el, start, Math.max(end, start + trigger.length));
+  typed.deleteContents();
+  if (item.page) {
+    const a = Object.assign(document.createElement('a'), { textContent: item.page });
+    a.dataset.page = item.page;
+    const space = document.createTextNode(' ');
+    typed.insertNode(space);
+    typed.insertNode(a);
+    linkTitles(el);
+    getSelection().collapse(space, 1);
+    return changed();
+  }
   cleanEmpty(el);
+  if (item.type === 'image') { placeCaret(el, start); changed(); return pickImage(block); }
   if (!el.textContent.trim()) setType(block, item.type);
   else insertAfter(block, item.type);
 }
@@ -511,7 +711,7 @@ editor.addEventListener('keydown', e => {
   const block = e.target.closest('.block');
   if (!block) return;
   const type = block.dataset.type;
-  const mod = e.metaKey || e.ctrlKey;
+  const mod = hasMod(e);
 
   // Cmd+A: first selects the block's text, a second press selects every block.
   if (mod && !e.shiftKey && e.key === 'a') {
@@ -533,12 +733,13 @@ editor.addEventListener('keydown', e => {
     return;
   }
 
-  if (type === 'divider') {
+  if (type === 'divider' || type === 'image') {
     if (e.key === 'Backspace' || e.key === 'Delete') {
       e.preventDefault();
       const prev = block.previousElementSibling, next = block.nextElementSibling;
       block.remove();
-      prev ? focusBlock(prev, 'end') : focusBlock(next, 0);
+      if (!prev && !next) editor.append(makeBlock({ type: 'p' }));
+      prev ? focusBlock(prev, 'end') : focusBlock(next || editor.firstElementChild, 0);
       changed();
     } else if (e.key === 'Enter') { e.preventDefault(); insertAfter(block, 'p'); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); focusBlock(block.previousElementSibling, 'end'); }
@@ -594,15 +795,23 @@ editor.addEventListener('keydown', e => {
   if (mod && e.shiftKey && e.key.toLowerCase() === 'x') { e.preventDefault(); document.execCommand('strikeThrough'); return; }
   if (mod && !e.shiftKey && e.key === 'e') { e.preventDefault(); toggleInlineCode(c); return; }
 
-  if (e.key === 'Enter') { e.preventDefault(); splitBlock(block); return; }
-  if (e.key === 'Backspace' && getSelection().isCollapsed && caretOffset(c) === 0) { e.preventDefault(); backspaceAtStart(block); return; }
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    formatTyped(true);
+    type === 'callout' ? splitCallout(block) : splitBlock(block);
+    return;
+  }
+  const atEnd = () => getSelection().isCollapsed && caretOffset(c) === c.textContent.length && !aroundCaret(c).after.trim();
+  if (e.key === 'Delete' && !mod && !e.altKey && atEnd()) { e.preventDefault(); deleteAtEnd(block); return; }
+  if (e.key === 'Backspace' && getSelection().isCollapsed && caretOffset(c) === 0 && !aroundCaret(c).before) { e.preventDefault(); backspaceAtStart(block); return; }
   if (e.key === 'Tab') {
     e.preventDefault();
     setIndent(block, +block.dataset.indent + (e.shiftKey ? -1 : 1));
     return;
   }
-  if (e.key === 'ArrowUp' && !e.shiftKey && atEdge(c, true) && block.previousElementSibling) { e.preventDefault(); focusBlock(block.previousElementSibling, 'end'); }
-  if (e.key === 'ArrowDown' && !e.shiftKey && atEdge(c, false) && block.nextElementSibling) { e.preventDefault(); focusBlock(block.nextElementSibling, 0); }
+  const key = lineKey(e);
+  if (key === 'ArrowUp' && !e.shiftKey && atEdge(c, true) && block.previousElementSibling) { e.preventDefault(); focusBlock(block.previousElementSibling, 'end'); }
+  if (key === 'ArrowDown' && !e.shiftKey && atEdge(c, false) && block.nextElementSibling) { e.preventDefault(); focusBlock(block.nextElementSibling, 0); }
 });
 
 function toggleInlineCode(c) {
@@ -648,12 +857,13 @@ editor.addEventListener('input', e => {
     }
 
     if (slash) {
-      if (slash.el !== c || off <= slash.start || text[slash.start] !== '/') closeSlash();
+      if (slash.el !== c || off <= slash.start || !text.startsWith(slash.trigger, slash.start)) closeSlash();
       else renderSlash();
     } else if (text[off - 1] === '/' && (off === 1 || /\s/.test(text[off - 2]))) {
       openSlash(block, c, off - 1);
-    }
+    } else if (text.slice(off - 2, off) === '[[') openSlash(block, c, off - 2, '[[');
   }
+  if (type !== 'code' && e.inputType === 'insertText') formatTyped();
   changed();
 });
 
@@ -700,12 +910,15 @@ editor.addEventListener('mousedown', e => {
 });
 
 editor.addEventListener('click', e => {
-  const a = e.target.closest('a[href]');
+  const a = e.target.closest('a');
   if (!a) return;
   e.preventDefault();
-  if (e.metaKey || e.ctrlKey) {
-    invoke('open_url', { url: a.getAttribute('href') }).catch(err => toast(err));
-  }
+  if (!hasMod(e)) return;
+  if (a.dataset.page) return openPageLink(a.dataset.page);
+  const url = a.hasAttribute('data-bare') ? a.textContent.trim() : a.getAttribute('href');
+  if (url) return invoke('open_url', { url }).catch(toast);
+  const page = a.dataset.href && findPage(decodePath(a.dataset.href), true);
+  if (page) openNote(page);
 });
 
 // ---------- block selection ----------
@@ -763,7 +976,7 @@ document.addEventListener('mouseup', () => { dragAnchor = null; });
 document.addEventListener('mousedown', e => { if (!editor.contains(e.target)) clearBlockSel(); });
 document.addEventListener('keydown', e => {
   if (!selBlocks.length) return;
-  const mod = e.metaKey || e.ctrlKey, k = e.key.toLowerCase();
+  const mod = hasMod(e), k = e.key.toLowerCase();
   if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); deleteSelectedBlocks(); }
   else if (mod && k === 'c') { e.preventDefault(); copySelectedBlocks(); }
   else if (mod && k === 'x') { e.preventDefault(); copySelectedBlocks().then(deleteSelectedBlocks); }
@@ -852,6 +1065,15 @@ editor.addEventListener('paste', e => {
   const html = e.clipboardData.getData('text/html');
   const plain = block.dataset.type === 'code' || e.target.classList.contains('lang');
   const cell = e.target.closest('.cell');
+  const images = pickedImages(e.clipboardData.files);
+  if (images.length && !text) return insertImages(block, images);
+  const address = text.trim(), sel = getSelection();
+  if (!plain && !sel.isCollapsed && /^(https?:\/\/|mailto:)\S+$/i.test(address) && !/^https?:\/\/\S+$/i.test(sel.toString().trim())) {
+    document.execCommand('createLink', false, address.replace(/\(/g, '%28').replace(/\)/g, '%29'));
+    linkTitles(block);
+    sel.collapseToEnd();
+    return changed();
+  }
   if (html && !plain) {
     const blocks = htmlToBlocks(html);
     const single = blocks.length === 1 && blocks[0].type === 'p';
@@ -870,6 +1092,14 @@ editor.addEventListener('paste', e => {
   }
   // Multi-line plain text: treat it as Markdown. It is new here, so it is written the usual way.
   insertBlocks(block, MD.parse(text).map(({ orig, ...b }) => b));
+});
+
+const carriesFiles = e => !sketchPath && e.dataTransfer?.types.includes('Files');
+document.addEventListener('dragover', e => { if (carriesFiles(e)) e.preventDefault(); });
+document.addEventListener('drop', e => {
+  if (!carriesFiles(e)) return;
+  e.preventDefault();
+  if (current) insertImages(blockAtY(e.clientY), pickedImages(e.dataTransfer.files));
 });
 
 // Click on the empty area below the blocks: continue writing at the end.
@@ -898,7 +1128,12 @@ titleEl.addEventListener('keydown', e => {
 titleEl.addEventListener('input', () => {
   clearTimeout(renameTimer);
   renameTimer = setTimeout(renameCurrent, 700);
+  holdTitle();
 });
+function holdTitle() {
+  const name = titleEl.textContent.trim();
+  if (current) invoke('hold_unsaved_title', { path: current, name: renameTimer && name && name !== base(current) ? name : null }).catch(() => {});
+}
 titleEl.addEventListener('blur', () => { if (renameTimer) renameCurrent(); });
 titleEl.addEventListener('paste', e => {
   e.preventDefault();
@@ -910,7 +1145,7 @@ function renameCurrent() {
   renameTimer = null;
   return enqueue(async () => {
     const name = titleEl.textContent.trim();
-    if (!current || !name || name === base(current)) return;
+    if (!current || !name || name === base(current)) return holdTitle();
     try {
       if (draftNote) {
         const md = serializeDoc();
@@ -919,12 +1154,14 @@ function renameCurrent() {
         draftNote = false;
       }
       const np = await invoke('rename', { path: current, name });
-      remapPageViews(current, np);
+      moveKeys(current, np);
       current = np;
       store.set('last', current);
       showCrumbs();
+      if (saveTimer) holdPage();
       await refreshTree(true);
     } catch (err) { toast(err); }
+    holdTitle();
   });
 }
 
@@ -937,28 +1174,60 @@ function serializeDoc() {
 function scheduleSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, 400);
+  holdPage();
+}
+function holdPage() {
+  if (!current) return;
+  const md = serializeDoc();
+  invoke('hold_unsaved_page', { path: current, content: md === lastSaved ? null : md, base: lastSaved }).catch(() => {});
+}
+function keepUnsaved(path, md, base, err) {
+  if (!unsaved.has(path)) toast(`Could not save “${nameOf(path)}”. Your text is kept here and Hebdo tries again. ${err}`, 9000);
+  unsaved.set(path, { md, base });
+  if (path === current && !saveTimer) saveTimer = setTimeout(save, 3000);
+  if (path === sketchPath && !sketchTimer) sketchTimer = setTimeout(saveSketch, 3000);
+}
+async function writeFile(path, md, base) {
+  let outside;
+  try { outside = await invoke('write_note', { path, content: md, base }); } catch (err) {
+    keepUnsaved(path, md, base, err);
+    return false;
+  }
+  if (outside) toast(`“${nameOf(path)}” was also changed outside Hebdo. That version is in its history.`, 9000);
+  else if (unsaved.has(path)) toast(`Saved “${nameOf(path)}”`);
+  unsaved.delete(path);
+  return true;
+}
+function retryUnsaved() {
+  for (const path of unsaved.keys()) {
+    if (path === current) continue;
+    if (path === sketchPath) { if (!sketchTimer) saveSketch(); continue; }
+    enqueue(async () => {
+      const u = unsaved.get(path);
+      if (u && path !== current && path !== sketchPath) await writeFile(path, u.md, u.base);
+    });
+  }
 }
 function save() {
   clearTimeout(saveTimer);
   saveTimer = null;
   return enqueue(async () => {
     if (!current) return;
-    const md = serializeDoc();
-    if (md === lastSaved) return;
-    const wasDraft = draftNote;
-    // `base` is the text last seen on disk. If the file says something else by now (an agent
-    // or a sync wrote it in the last moments), the backend keeps that version in page history.
-    const outside = await invoke('write_note', { path: current, content: md, base: lastSaved });
+    const path = current, md = serializeDoc();
+    if (md === lastSaved) { unsaved.delete(path); return; }
+    if (!await writeFile(path, md, lastSaved) || path !== current) return;
     lastSaved = md;
-    if (outside) toast('This page was also changed outside Hebdo. That version is in Page history.', 9000);
-    if (wasDraft) {
+    if (draftNote) {
       draftNote = false;
       store.set('last', current);
       const d = dirOf(current);
       if (d) { openDirs.add(d); store.set('openDirs', [...openDirs]); }
       await refreshTree(true);
     }
-  }).catch(err => toast('Save failed: ' + err));
+  });
+}
+async function flushTyping() {
+  while (renameTimer || (saveTimer && !unsaved.has(current))) await flush();
 }
 async function flush() {
   snapshot();
@@ -1026,7 +1295,14 @@ function showEmpty() {
   $('#page').hidden = true;
   applyPageView();
   store.set('last', null);
+  invoke('drop_unsaved').catch(() => {});
   markActive();
+}
+
+async function readLatest(path) {
+  const text = await invoke('read_note', { path }).catch(err => { if (!unsaved.has(path)) throw err; });
+  await flushTyping();
+  return text;
 }
 
 async function openNote(path, { focusTitle = false } = {}) {
@@ -1036,9 +1312,13 @@ async function openNote(path, { focusTitle = false } = {}) {
   closeSlash();
   closeFind();
   let md;
-  try { md = await invoke('read_note', { path }); } catch (err) { toast(err); return; }
+  try { md = await readLatest(path); } catch (err) { toast(err); return; }
+  const kept = unsaved.get(path);
+  if (kept) md = kept.base ?? '';
   current = path;
   draftNote = false;
+  forgetImages();
+  remember(path);
   applyPageView();
   lastSaved = md;
   selectedDir = dirOf(path);
@@ -1046,7 +1326,8 @@ async function openNote(path, { focusTitle = false } = {}) {
   titleEl.textContent = base(path);
   showCrumbs();
   $('#page').hidden = false; // shown before render: code blocks read their text through layout
-  render(md);
+  render(kept ? kept.md : md);
+  if (kept) scheduleSave();
   snapshot();
   $('#main').scrollTop = 0;
   expandTo(path);
@@ -1085,12 +1366,25 @@ async function newFolder(dir = selectedDir) {
   } catch (err) { toast(err); }
 }
 
+const RECENT_MAX = 20;
+let recent = store.get('recent', []);
+function remember(path) {
+  recent = [path, ...recent.filter(p => p !== path)].slice(0, RECENT_MAX);
+  store.set('recent', recent);
+}
+function moveKeys(from, to) {
+  const moved = k => k === from || k.startsWith(from + '/') ? to + k.slice(from.length) : k;
+  remapPageViews(from, to);
+  for (const map of [histories, unsaved]) {
+    for (const [k, v] of [...map]) if (moved(k) !== k) { map.delete(k); map.set(moved(k), v); }
+  }
+  recent = recent.map(moved);
+  store.set('recent', recent);
+}
+
 // Keep the open note pointed at the right file after its folder or itself moves.
 function remap(from, to) {
-  remapPageViews(from, to);
-  for (const [k, h] of [...histories]) {
-    if (k === from || k.startsWith(from + '/')) { histories.delete(k); histories.set(to + k.slice(from.length), h); }
-  }
+  moveKeys(from, to);
   if (sketchPath && (sketchPath === from || sketchPath.startsWith(from + '/'))) {
     sketchPath = to + sketchPath.slice(from.length);
     store.set('last', sketchPath);
@@ -1102,6 +1396,7 @@ function remap(from, to) {
   store.set('last', current);
   titleEl.textContent = base(current);
   showCrumbs();
+  if (saveTimer) holdPage();
 }
 
 // ---------- sketches ----------
@@ -1129,8 +1424,10 @@ const themeNow = () => settings.theme !== 'system' ? settings.theme
 async function openSketch(path) {
   await flush();
   let json;
-  try { json = await invoke('read_note', { path }); } catch (err) { toast(err); return; }
+  try { json = await readLatest(path); } catch (err) { toast(err); return; }
   await closeSketch();
+  const kept = unsaved.get(path);
+  if (kept) json = kept.base ?? '';
   closeSlash();
   closeFind();
   current = null;
@@ -1142,6 +1439,7 @@ async function openSketch(path) {
   sketchEl.hidden = false;
   sketchPath = path;
   sketchSaved = json;
+  remember(path);
   selectedDir = dirOf(path);
   store.set('last', path);
   expandTo(path);
@@ -1150,18 +1448,23 @@ async function openSketch(path) {
   try { lib = await loadSketchLib(); } catch (err) { toast('Could not load the whiteboard: ' + err); return; }
   if (sketchPath !== path || sketch) return; // another file was opened while loading
   sketch = lib.mount(sketchEl, {
-    json,
+    json: kept ? kept.md : json,
     theme: themeNow(),
     onChange: () => { clearTimeout(sketchTimer); sketchTimer = setTimeout(saveSketch, 400); },
   });
 }
+sketchEl.addEventListener('pointerup', () => setTimeout(() => { if (sketchTimer) saveSketch(); }, 30));
 function saveSketch() {
   clearTimeout(sketchTimer);
   sketchTimer = null;
   const path = sketchPath, json = sketch?.json();
-  if (!path || !json || json === sketchSaved) return Promise.resolve();
+  if (!path || !json) return Promise.resolve();
+  if (json === sketchSaved) { unsaved.delete(path); return Promise.resolve(); }
+  const before = sketchSaved;
   sketchSaved = json;
-  return enqueue(() => invoke('write_note', { path, content: json })).catch(err => toast('Save failed: ' + err));
+  return enqueue(async () => {
+    if (!await writeFile(path, json, before) && path === sketchPath) sketchSaved = before;
+  });
 }
 // save=false when the file is gone (trashed or deleted outside the app), so it isn't written back.
 async function closeSketch(save = true) {
@@ -1200,13 +1503,22 @@ const ICON_SKETCH = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"
 const ICON_LINK = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M1.5 3.5h4.5l1.5 1.5h7v8.5h-13z"/><path d="M6.5 11.5l3.5-3.5M7.5 8h2.5v2.5"/></svg>';
 const ICON_FOLDER = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M1.5 3.5h4.5l1.5 1.5h7v8.5h-13z"/></svg>';
 
+let treeRun = 0, treeShown = 0;
+function flatPages(nodes) {
+  return nodes.flatMap(n => n.dir ? flatPages(n.children) : [{ title: n.name, path: n.path }]);
+}
 async function refreshTree(force) {
   if (treeEl.querySelector('input')) return; // don't clobber an inline rename
+  const run = ++treeRun;
   const nodes = await invoke('tree');
+  if (run < treeShown || treeEl.querySelector('input')) return;
+  treeShown = run;
   const json = JSON.stringify(nodes);
   if (!force && json === treeJson) return;
   treeJson = json;
+  pageList = flatPages(nodes);
   collectJournalPaths(nodes);
+  const focused = treeEl.contains(document.activeElement) ? document.activeElement.dataset.path : null;
   treeEl.replaceChildren();
   const sk = nodes.find(n => n.dir && n.path === SKETCHES);
   const notes = nodes.filter(n => n !== sk);
@@ -1218,6 +1530,7 @@ async function refreshTree(force) {
   if (!sk?.children.length) treeEl.append(emptyRow('No sketches yet'));
   renderNodes(sk?.children || [], treeEl, 0);
   markActive();
+  if (focused != null) focusRow(rowOf(focused));
 }
 // Section headers act as drop targets: Notes for the top level, Sketches for the Sketches folder.
 function sectionRow(label, path) {
@@ -1239,6 +1552,10 @@ function renderNodes(nodes, parent, depth) {
     row.draggable = true;
     row.style.paddingLeft = depth * 14 + 4 + 'px';
     const isOpen = openDirs.has(n.path);
+    row.setAttribute('role', 'treeitem');
+    row.setAttribute('aria-level', depth + 1);
+    if (n.dir) row.setAttribute('aria-expanded', isOpen);
+    row.tabIndex = -1;
     row.innerHTML = `<span class="twisty">${n.dir ? (isOpen ? '▼' : '▶') : ''}</span><span class="icon">${n.link ? ICON_LINK : n.dir ? ICON_FOLDER : isSketch(n.path) ? ICON_SKETCH : ICON_PAGE}</span><span class="label"></span>`;
     row.querySelector('.label').textContent = n.name;
     parent.append(row);
@@ -1254,9 +1571,37 @@ function renderNodes(nodes, parent, depth) {
     }
   }
 }
+const treeRows = () => [...treeEl.querySelectorAll('.item:not(.section)')];
+const rowOf = path => treeRows().find(el => el.dataset.path === path);
+function focusRow(row) {
+  if (!row) return;
+  for (const el of treeRows()) el.tabIndex = el === row ? 0 : -1;
+  row.focus();
+}
+treeEl.addEventListener('keydown', async e => {
+  const row = e.target;
+  if (!row.classList.contains('item') || hasMod(e) || e.altKey) return;
+  const rows = treeRows(), i = rows.indexOf(row), path = row.dataset.path;
+  const isOpen = row.dataset.dir && openDirs.has(path);
+  const steps = { ArrowDown: rows[i + 1], ArrowUp: rows[i - 1], Home: rows[0], End: rows[rows.length - 1] };
+  if (e.key in steps) focusRow(steps[e.key]);
+  else if (e.key === 'ArrowRight') row.dataset.dir && !isOpen ? row.click() : focusRow(rows[i + 1]);
+  else if (e.key === 'ArrowLeft') isOpen ? row.click() : focusRow(rowOf(dirOf(path)));
+  else if (e.key === 'F2') startRename(path);
+  else if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    if (row.dataset.dir) return row.click();
+    await openNote(path);
+    if (current === path) focusBlock(editor.firstElementChild, 0);
+    return;
+  } else return;
+  e.preventDefault();
+});
 function markActive() {
   const open = current || sketchPath;
   for (const el of treeEl.querySelectorAll('.item')) el.classList.toggle('active', el.dataset.path === open);
+  const reachable = treeEl.querySelector('.item.active:not(.section)') || treeRows()[0];
+  for (const el of treeRows()) { el.tabIndex = el === reachable ? 0 : -1; el.setAttribute('aria-selected', el.dataset.path === open); }
   renderCalendar();
 }
 function expandTo(path) {
@@ -1320,6 +1665,7 @@ async function trashItem(path) {
   try {
     await enqueue(() => invoke('delete', { path }));
     const open = current || sketchPath;
+    for (const k of unsaved.keys()) if (k === path || k.startsWith(path + '/')) unsaved.delete(k);
     if (open && (open === path || open.startsWith(path + '/'))) showEmpty();
     toast('Moved to Trash');
     refreshTree(true);
@@ -1339,6 +1685,7 @@ async function linkFolder(dir) {
 }
 async function unlinkFolder(path) {
   await flush();
+  if ([...unsaved.keys()].some(k => k.startsWith(path + '/'))) return toast('A page in this folder is not saved yet, so the folder stays linked.', 6000);
   try {
     await enqueue(() => invoke('delete', { path }));
     const open = current || sketchPath;
@@ -1391,6 +1738,7 @@ treeEl.addEventListener('drop', async e => {
     const np = await enqueue(() => invoke('move_item', { path: from, dir }));
     if (dir) openDirs.add(dir);
     remap(from, np);
+    readOutsideEdits();
     refreshTree(true);
   } catch (err) { toast(err); }
 });
@@ -1471,8 +1819,19 @@ function openPalette() {
   pInput.focus();
 }
 function closePalette() { palette.hidden = true; pInput.blur(); }
+let searchRun = 0;
+function recentHits() {
+  const open = current || sketchPath;
+  const known = new Map(pageList.map(p => [p.path, p]));
+  const first = recent.filter(p => known.has(p)).map(p => known.get(p));
+  const rest = pageList.filter(p => !recent.includes(p.path)).sort((a, b) => a.title.localeCompare(b.title));
+  return [...first, ...rest].filter(p => p.path !== open).slice(0, 50).map(p => ({ ...p, snippet: p.path }));
+}
 async function runSearch() {
-  hits = await invoke('search', { query: pInput.value.trim() });
+  const run = ++searchRun, query = pInput.value.trim();
+  const found = query ? await invoke('search', { query }) : recentHits();
+  if (run !== searchRun || historyPath) return;
+  hits = found;
   hitIndex = 0;
   renderHits();
 }
@@ -1566,7 +1925,7 @@ const FONTS = {
   'Menlo': 'Menlo, monospace',
   'Courier New': '"Courier New", Courier, monospace',
 };
-const DEFAULTS = { theme: 'light', uiFont: 'New York', pageFont: 'New York', codeFont: 'SF Mono', pageSize: '16', calMode: 'daily' };
+const DEFAULTS = { theme: 'light', uiFont: 'New York', pageFont: 'New York', codeFont: 'SF Mono', pageSize: '16', calMode: 'daily', carryTodos: 'on', updates: 'off' };
 const settings = { ...DEFAULTS, ...store.get('settings', {}) };
 const fontStack = name => FONTS[name] || `"${name.replace(/"/g, '')}", ${FONTS.System}`;
 
@@ -1582,6 +1941,8 @@ function applySettings() {
   root.style.setProperty('--page-size', settings.pageSize + 'px');
   for (const b of $('#theme-seg').children) b.classList.toggle('on', b.dataset.theme === settings.theme);
   for (const b of $('#cal-mode-seg').children) b.classList.toggle('on', b.dataset.cal === settings.calMode);
+  for (const b of $('#carry-seg').children) b.classList.toggle('on', b.dataset.carry === settings.carryTodos);
+  for (const b of $('#updates-seg').children) b.classList.toggle('on', b.dataset.updates === settings.updates);
   const tl = $('#today-label');
   if (tl) tl.textContent = settings.calMode === 'daily' ? 'Today' : 'This week';
   $('#today-btn').title = keys(settings.calMode === 'daily' ? 'Today (⌘T)' : 'This week (⌘T)');
@@ -1606,11 +1967,46 @@ for (const [k, sel] of Object.entries(fontInputs)) {
 $('#set-page-size').addEventListener('change', e => setSetting('pageSize', e.target.value));
 $('#theme-seg').addEventListener('click', e => { if (e.target.dataset.theme) setSetting('theme', e.target.dataset.theme); });
 $('#cal-mode-seg').addEventListener('click', e => { if (e.target.dataset.cal) setSetting('calMode', e.target.dataset.cal); });
+$('#carry-seg').addEventListener('click', e => { if (e.target.dataset.carry) setSetting('carryTodos', e.target.dataset.carry); });
+$('#updates-seg').addEventListener('click', e => {
+  if (!e.target.dataset.updates) return;
+  setSetting('updates', e.target.dataset.updates);
+  if (settings.updates === 'on') checkForUpdate();
+});
+
+const RELEASES = 'https://github.com/dominik-hurcik/hebdo/releases/latest';
+const LATEST_RELEASE = 'https://api.github.com/repos/dominik-hurcik/hebdo/releases/latest';
+const DAY = 24 * 60 * 60 * 1000;
+let appVersion = '';
+function isNewer(a, b) {
+  const [x, y] = [a, b].map(v => v.replace(/^v/, '').split('.').map(Number));
+  const i = [0, 1, 2].find(n => (x[n] || 0) !== (y[n] || 0));
+  return i !== undefined && (x[i] || 0) > (y[i] || 0);
+}
+async function checkForUpdate() {
+  store.set('updateCheckedAt', Date.now());
+  const note = $('#update-note');
+  note.textContent = 'Checking…';
+  try {
+    const res = await fetch(LATEST_RELEASE, { cache: 'no-store', referrerPolicy: 'no-referrer' });
+    if (!res.ok) throw Error('GitHub answered ' + res.status);
+    const { tag_name: tag } = await res.json();
+    const newer = isNewer(tag, appVersion);
+    note.textContent = newer ? `Hebdo ${tag.replace(/^v/, '')} is out` : 'You have the latest version';
+    $('#update-btn').hidden = !newer;
+  } catch (err) { note.textContent = 'Could not check. ' + (err.message || err); }
+}
+function checkForUpdateDaily() {
+  if (settings.updates === 'on' && Date.now() - store.get('updateCheckedAt', 0) > DAY) checkForUpdate();
+}
+$('#check-update-btn').onclick = checkForUpdate;
+$('#update-btn').onclick = () => invoke('open_url', { url: RELEASES }).catch(toast);
+
 function showRootPath() {
   const short = rootDir.replace(/^\/Users\/[^/]+/, '~');
   $('#root-path').textContent = short;
   const sr = $('#set-root-path');
-  if (sr) { sr.textContent = short; sr.title = rootDir; }
+  if (sr) { sr.textContent = '\u200e' + short; sr.title = rootDir; }
 }
 function openSettings() {
   for (const [k, sel] of Object.entries(fontInputs)) $(sel).value = settings[k];
@@ -1620,11 +2016,17 @@ function openSettings() {
 }
 $('#set-root-btn').onclick = async () => {
   try {
-    const np = await invoke('choose_root_dir');
+    const np = await invoke('pick_root_dir');
     if (!np || np === rootDir) return;
     await flush();
-    showEmpty();
+    if (unsaved.size) return toast('Some pages are not saved yet, so the notes folder stays the same.', 6000);
+    await enqueue(async () => {
+      await invoke('use_picked_root_dir');
+      showEmpty();
+    });
     histories.clear();
+    recent = [];
+    store.set('recent', recent);
     rootDir = np;
     selectedDir = '';
     openDirs.clear();
@@ -1669,20 +2071,10 @@ function runFind() {
   findIdx = 0;
   const q = findInput.value.toLowerCase();
   if (!q || !current) { findCount.textContent = ''; return; }
-  for (const root of [titleEl, editor]) {
-    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, n =>
-      n.parentElement?.closest('.hl') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
-    let node;
-    while ((node = w.nextNode())) {
-      const hay = node.nodeValue.toLowerCase();
-      let pos = 0;
-      while ((pos = hay.indexOf(q, pos)) !== -1) {
-        const r = document.createRange();
-        r.setStart(node, pos);
-        r.setEnd(node, pos + q.length);
-        findRanges.push(r);
-        pos += q.length;
-      }
+  for (const field of [titleEl, ...editor.querySelectorAll('.content, .cell')]) {
+    const hay = field.textContent.toLowerCase();
+    for (let pos = hay.indexOf(q); pos !== -1; pos = hay.indexOf(q, pos + q.length)) {
+      findRanges.push(rangeAt(field, pos, pos + q.length));
     }
   }
   showFindMatch(0);
@@ -1733,6 +2125,7 @@ function collectJournalPaths(nodes) {
 function renderCalendar() {
   const el = $('#calendar');
   if (!el) return;
+  const focusedDay = el.contains(document.activeElement) ? document.activeElement.dataset.date : null;
   const mode = settings.calMode || 'daily';
   el.className = mode;
   const todayKey = CAL.dateKey(new Date());
@@ -1743,10 +2136,10 @@ function renderCalendar() {
     `</div><div class="cal-dow"><span>W</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span></div>`;
   for (const r of rows) {
     const wkPath = `Journal/${r.key}.md`;
-    const wkActive = mode === 'weekly' && current === wkPath;
+    const wkActive = current === wkPath;
     const wkHas = journalPaths.has(wkPath);
     html += `<div class="cal-row${wkActive ? ' active' : ''}" data-week="${r.key}" data-date="${r.days[0].key}">`;
-    html += `<span class="cal-wk${wkHas ? ' has-note' : ''}" title="Week ${r.week}">${r.week}</span>`;
+    html += `<span class="cal-wk${wkHas ? ' has-note' : ''}" title="Open the note for week ${r.week}">${r.week}</span>`;
     for (const d of r.days) {
       const dayPath = `Journal/${d.key}.md`;
       const cls = ['cal-day'];
@@ -1754,22 +2147,58 @@ function renderCalendar() {
       if (d.key === todayKey) cls.push('today');
       if (mode === 'daily' && current === dayPath) cls.push('active');
       if (journalPaths.has(dayPath)) cls.push('has-note');
-      html += `<span class="${cls.join(' ')}" data-date="${d.key}">${d.date.getDate()}</span>`;
+      html += `<span class="${cls.join(' ')}" data-date="${d.key}" role="button" tabindex="-1" aria-label="${d.date.toDateString()}">${d.date.getDate()}</span>`;
     }
     html += '</div>';
   }
   el.innerHTML = html;
+  const reachable = el.querySelector('.cal-day.active, .cal-day.today') || el.querySelector('.cal-day:not(.out)');
+  reachable.tabIndex = 0;
+  if (focusedDay) focusDay(focusedDay);
 }
+function focusDay(key) {
+  const day = calEl.querySelector(`.cal-day[data-date="${key}"]`);
+  if (!day) return;
+  calEl.querySelectorAll('.cal-day').forEach(d => { d.tabIndex = d === day ? 0 : -1; });
+  day.focus();
+}
+const dayFrom = key => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); };
+calEl.addEventListener('keydown', e => {
+  const key = e.target.closest('.cal-day')?.dataset.date;
+  if (!key || hasMod(e)) return;
+  const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key];
+  if (step) {
+    e.preventDefault();
+    const d = dayFrom(key);
+    d.setDate(d.getDate() + step);
+    const isShown = calEl.querySelector(`.cal-day:not(.out)[data-date="${CAL.dateKey(d)}"]`);
+    if (!isShown) { calYear = d.getFullYear(); calMonth = d.getMonth(); renderCalendar(); }
+    focusDay(CAL.dateKey(d));
+  } else if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    openCalendarNote(dayFrom(key), e.shiftKey ? 'weekly' : settings.calMode);
+  }
+});
 
-async function openCalendarNote(d = new Date()) {
+async function openTodosBefore(note) {
+  const path = settings.carryTodos === 'on' && CAL.previousNote(journalPaths, note.key);
+  if (!path) return [];
+  try { return MD.parse(await invoke('read_note', { path })); } catch { return []; }
+}
+async function openCalendarNote(d = new Date(), mode = settings.calMode) {
   await flush();
-  const note = (settings.calMode === 'daily' ? CAL.dailyNote : CAL.weeklyNote)(d);
-  if (journalPaths.has(note.path)) return openNote(note.path);
+  const noteFor = mode === 'daily' ? CAL.dailyNote : CAL.weeklyNote;
+  const note = noteFor(d);
+  if (journalPaths.has(note.path) || unsaved.has(note.path)) return openNote(note.path);
+  const isNow = note.key === noteFor(new Date()).key;
+  const blocks = CAL.carryTodos(MD.parse(note.template), isNow ? await openTodosBefore(note) : []);
   // Open as an unsaved draft so browsing empty days never clutters Journal/.
   await closeSketch();
+  await flushTyping();
   closeSlash();
   closeFind();
-  const normalized = MD.serialize(MD.parse(note.template));
+  const normalized = MD.serialize(blocks);
+  forgetImages();
   current = note.path;
   draftNote = true;
   lastSaved = normalized;
@@ -1783,7 +2212,7 @@ async function openCalendarNote(d = new Date()) {
   snapshot();
   $('#main').scrollTop = 0;
   markActive();
-  const todo = editor.querySelector('.block[data-type="todo"]');
+  const todo = [...editor.querySelectorAll('.block[data-type="todo"]')].find(b => !content(b).textContent.trim());
   focusBlock(todo || editor.firstElementChild, 0);
 }
 
@@ -1803,9 +2232,9 @@ calEl.addEventListener('click', e => {
   const day = e.target.closest('.cal-day');
   const row = e.target.closest('.cal-row');
   if (!row) return;
+  const isWeek = !!e.target.closest('.cal-wk');
   const key = (settings.calMode === 'daily' && day) ? day.dataset.date : row.dataset.date;
-  const [y, m, dd] = key.split('-').map(Number);
-  openCalendarNote(new Date(y, m - 1, dd));
+  openCalendarNote(dayFrom(key), isWeek ? 'weekly' : settings.calMode);
 });
 
 // ---------- global ----------
@@ -1824,13 +2253,12 @@ $('#new-sketch-btn').onclick = () => newSketch();
 $('#root-path').onclick = () => copyPath('');
 
 document.addEventListener('keydown', e => {
-  const mod = e.metaKey || e.ctrlKey;
-  if (!mod) return;
+  if (!hasMod(e)) return;
   const k = e.key.toLowerCase();
   if (k === 'z' || k === 'y') {
     // Page undo whenever the page has focus or blocks are selected; native undo elsewhere (title, search).
     const a = document.activeElement;
-    if (current && palette.hidden && settingsEl.hidden && (editor.contains(a) || a === document.body || !a)) {
+    if (current && palette.hidden && settingsEl.hidden && !a?.closest('input:not(.check), select, #title')) {
       e.preventDefault();
       undo(k === 'y' || e.shiftKey ? 1 : -1);
     }
@@ -1852,18 +2280,26 @@ document.addEventListener('keydown', e => {
 // Pick up edits made outside the app (AI agents, other editors, sync) every 2 seconds.
 setInterval(() => {
   refreshTree().catch(() => {});
-  enqueue(async () => {
+  retryUnsaved();
+  checkForUpdateDaily();
+  readOutsideEdits();
+}, 2000);
+function readOutsideEdits() {
+  return enqueue(async () => {
     if (sketchPath && sketch && !sketchTimer) {
-      const path = sketchPath;
+      const path = sketchPath, seen = sketchSaved;
+      const isStale = () => path !== sketchPath || !sketch || sketchTimer || unsaved.has(path) || seen !== sketchSaved;
       let json;
-      try { json = await invoke('read_note', { path }); } catch { return showEmpty(); }
-      if (path === sketchPath && json !== sketchSaved) { sketchSaved = json; sketch.load(json); }
+      try { json = await invoke('read_note', { path }); } catch { return isStale() ? undefined : showEmpty(); }
+      if (!isStale() && json !== sketchSaved) { sketchSaved = json; sketch.load(json); }
       return;
     }
     if (!current || draftNote || saveTimer || renameTimer) return;
+    const path = current;
+    const isStale = () => path !== current || draftNote || saveTimer || renameTimer || unsaved.has(path);
     let md;
-    try { md = await invoke('read_note', { path: current }); } catch { return showEmpty(); }
-    if (md !== lastSaved) {
+    try { md = await invoke('read_note', { path }); } catch { return isStale() ? undefined : showEmpty(); }
+    if (!isStale() && md !== lastSaved) {
       const hadFocus = editor.contains(document.activeElement);
       const idx = focusedIndex();
       const activeField = document.activeElement?.closest?.('.content, .cell');
@@ -1878,12 +2314,15 @@ setInterval(() => {
       if (!findBar.hidden) runFind();
     }
   });
-}, 2000);
+}
 window.addEventListener('blur', () => flush());
 
 (async () => {
   rootDir = await invoke('root_dir');
   showRootPath();
+  appVersion = await window.__TAURI__.app.getVersion();
+  $('#app-version').textContent = 'Hebdo ' + appVersion;
+  if (settings.updates === 'on') checkForUpdate();
   await refreshTree(true);
   const last = store.get('last', null);
   if (last) await openNote(last).catch(() => {});

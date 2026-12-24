@@ -9,15 +9,16 @@
 <body>
   <aside id="sidebar">
     <div class="drag" data-tauri-drag-region></div>
+    <button class="side-btn" id="update-btn" hidden>Update available</button>
     <button class="side-btn" id="search-btn" title="Search (⌘K)">Search <kbd>⌘K</kbd></button>
     <button class="side-btn" id="today-btn" title="Today (⌘T)"><span id="today-label">Today</span> <kbd>⌘T</kbd></button>
     <button class="side-btn" id="new-note-btn" title="New page (⌘N)">New page <kbd>⌘N</kbd></button>
     <button class="side-btn" id="new-folder-btn" title="New folder (⇧⌘N)">New folder <kbd>⇧⌘N</kbd></button>
     <button class="side-btn" id="new-sketch-btn" title="New sketch (⌥⌘N)">New sketch <kbd>⌥⌘N</kbd></button>
     <button class="side-btn" id="settings-btn" title="Settings (⌘,)">Settings <kbd>⌘,</kbd></button>
-    <div id="tree" role="tree"></div>
+    <div id="tree" role="tree" aria-label="Pages"></div>
     <div id="calendar" aria-label="Calendar"></div>
-    <div id="root-path" title="Notes folder. Click to copy the path for AI agents."></div>
+    <button id="root-path" title="Notes folder. Click to copy the path for AI agents."></button>
   </aside>
   <main id="main">
     <div class="drag top-drag" data-tauri-drag-region></div>
@@ -71,6 +72,11 @@
           <button data-cal="daily">Daily</button><button data-cal="weekly">Weekly</button>
         </div>
       </div>
+      <div class="setting"><span>Carry over unfinished to-dos</span>
+        <div class="seg" id="carry-seg">
+          <button data-carry="on">On</button><button data-carry="off">Off</button>
+        </div>
+      </div>
       <label class="setting"><span>Menu font</span><input id="set-ui-font" list="font-list" spellcheck="false"></label>
       <label class="setting"><span>Page font</span><input id="set-page-font" list="font-list" spellcheck="false"></label>
       <label class="setting"><span>Code font</span><input id="set-code-font" list="font-list" spellcheck="false"></label>
@@ -90,6 +96,20 @@
         </div>
       </div>
       <div class="setting-note">Point this at an iCloud Drive or Dropbox folder to sync across devices.</div>
+      <div class="setting-sep"></div>
+      <div class="setting"><span>Check for updates daily</span>
+        <div class="seg" id="updates-seg">
+          <button data-updates="on">On</button><button data-updates="off">Off</button>
+        </div>
+      </div>
+      <div class="setting">
+        <span id="app-version"></span>
+        <div class="folder-ctl">
+          <span id="update-note" class="folder-note" role="status"></span>
+          <button id="check-update-btn" type="button">Check now</button>
+        </div>
+      </div>
+      <div class="setting-note">A check asks GitHub for the latest version number. Hebdo sends nothing about you or your notes.</div>
       <datalist id="font-list"></datalist>
       <datalist id="lang-list"></datalist>
     </div>

@@ -159,7 +159,7 @@ body.sketching #empty { display: none; }
 /* Thin drag strip above Excalidraw's toolbar; with the sidebar hidden, make room for the traffic lights. */
 body.sketching .top-drag { height: 12px; }
 body.sketching.no-sidebar #sketch { top: 30px; }
-#root-path { color: var(--faint); font-size: 11px; padding: 6px 10px; cursor: pointer; word-break: break-all; }
+#root-path { flex: none; border: 0; background: none; text-align: left; color: var(--faint); font-size: 11px; padding: 6px 10px; cursor: pointer; word-break: break-all; }
 #root-path:hover { color: var(--muted); }
 
 /* Main page */
@@ -212,6 +212,16 @@ body.sketching.no-sidebar #sketch { top: 30px; }
 .callout-icon { flex: none; cursor: pointer; user-select: none; -webkit-user-select: none; }
 .block[data-type="divider"] { padding: 10px 0; outline: none; border-radius: 4px; }
 .block[data-type="divider"] hr { flex: 1; border: 0; border-top: 1px solid var(--border); margin: 0; }
+.block[data-type="image"] { outline: none; border-radius: 6px; margin: 6px 0; }
+.block[data-type="image"] img { max-width: 100%; max-height: 80vh; border-radius: 6px; }
+.block[data-type="image"]:focus { box-shadow: 0 0 0 2px var(--accent); }
+.image-note { color: var(--muted); font-size: 0.9em; }
+.item:focus-visible, .cal-day:focus-visible, .side-btn:focus-visible, #root-path:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+#update-btn { color: var(--accent); font-weight: 600; }
+#update-btn[hidden] { display: none; }
+#calendar.daily .cal-row.active .cal-wk { color: var(--text); font-weight: 700; }
+.cal-wk:hover { color: var(--text); }
+.folder-note { color: var(--muted); font-size: 12px; text-align: right; }
 .block[data-type="divider"]:focus { background: rgba(35, 131, 226, 0.15); }
 
 .content code, .cell code {
@@ -219,8 +229,8 @@ body.sketching.no-sidebar #sketch { top: 30px; }
   background: var(--code-bg); color: #eb5757; padding: 2px 5px; border-radius: 4px;
 }
 .content a, .cell a { color: inherit; text-decoration: underline; text-decoration-color: var(--faint); cursor: text; }
-.content a[href], .cell a[href] { cursor: pointer; }
-.content a[href]:hover, .cell a[href]:hover { text-decoration-color: var(--accent); color: var(--accent); }
+.content a[href], .cell a[href], .content a[data-page], .cell a[data-page] { cursor: pointer; }
+.content a[href]:hover, .cell a[href]:hover, .content a[data-page]:hover, .cell a[data-page]:hover { text-decoration-color: var(--accent); color: var(--accent); }
 
 .block[data-type="code"] { display: block; background: var(--code-bg); border-radius: 6px; margin: 6px 0; padding: 0; }
 .code-bar { display: flex; justify-content: space-between; padding: 6px 10px 0; }
@@ -305,7 +315,7 @@ td:focus, th:focus { box-shadow: inset 0 0 0 2px rgba(35, 131, 226, 0.5); }
 }
 
 /* Settings */
-#settings .palette-box { padding: 18px 22px 20px; width: min(460px, 90vw); }
+#settings .palette-box { padding: 18px 22px 20px; width: min(460px, 90vw); max-height: 80vh; overflow-y: auto; }
 #settings h2 { margin: 0 0 14px; font-size: 17px; }
 .setting { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 8px 0; font-size: 14px; }
 .setting select, .setting input {

@@ -2,8 +2,7 @@
 # Installs the latest Hebdo release into /Applications.
 # Usage: curl -fsSL https://hebdo.app/install.sh | bash
 #
-# Files downloaded with curl do not get the macOS quarantine flag,
-# so Gatekeeper does not block this unsigned build.
+# The release is signed and notarized by Apple.
 set -euo pipefail
 
 REPO="dominik-hurcik/hebdo"
@@ -11,7 +10,7 @@ URL="https://github.com/$REPO/releases/latest/download/Hebdo.app.zip"
 APP="/Applications/Hebdo.app"
 
 if [ "$(uname)" != "Darwin" ]; then
-  echo "Hebdo's install.sh is for macOS. On Windows, use install.ps1." >&2
+  echo "Hebdo runs on macOS only." >&2
   exit 1
 fi
 

@@ -1,7 +1,7 @@
 // Markdown <-> block model. Kept DOM-free so it can be tested with plain Node.
 // A block is { type, text (inline markdown), indent, checked?, lang?, rows?, orig? }.
 // Text is one line, except in code and callouts.
-// Types: p h1 h2 h3 ul ol todo quote callout code table divider
+// Types: p h1 h2 h3 ul ol todo quote callout code table divider image
 //
 // parse() records where each block came from in `orig`. serialize() writes a block back
 // exactly as it stood in the file unless the block changed, so opening a page never
@@ -24,6 +24,12 @@
   }
   // True while a block is the kind of block, at the depth, it was in the file.
   const still = b => !!b.orig && b.orig.type === b.type && b.orig.indent === (b.indent || 0);
+
+  const IMAGE = /^!\[([^\]]*)\]\(\s*(?:<([^<>]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+"[^"]*")?\s*\)$/;
+  function imageParts(text) {
+    const m = text.match(IMAGE);
+    return m && { alt: m[1], src: m[2] || m[3] };
+  }
 
   function parse(md) {
     const lines = md.replace(/\r\n?/g, '\n').split('\n');
@@ -78,6 +84,7 @@
       if ((m = r.match(/^[-*+]\s+(.*)$/))) return one({ type: 'ul', indent }, m[1]);
       if ((m = r.match(/^\d+[.)]\s+(.*)$/))) return one({ type: 'ol', indent }, m[1]);
       if ((m = r.match(/^>\s?(.*)$/))) return one({ type: 'quote' }, m[1]);
+      if (IMAGE.test(r.trimEnd())) return one({ type: 'image' }, r);
       return one({ type: 'p' }, r);
     }
 
@@ -193,6 +200,19 @@
   function esc(s) {
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
+  const ADDRESS = /https?:\/\/[^\s<\u0000]+/g;
+  function splitAddress(found) {
+    let url = found;
+    for (;;) {
+      const unopened = url.endsWith(')') && url.split(')').length > url.split('(').length;
+      const entity = /&\w+;$/.test(url);
+      const end = unopened ? 1
+        : entity ? (url.match(/(&quot;|&gt;)$/) || [''])[0].length
+        : (url.match(/[.,:;!?'*_~]$/) || [''])[0].length;
+      if (!end) return [url, found.slice(url.length)];
+      url = url.slice(0, -end);
+    }
+  }
   function inlineToHtml(md) {
     // Finished pieces are parked behind a placeholder so the later rules cannot touch them.
     const held = [];
@@ -202,14 +222,15 @@
       .replace(/`([^`]+)`/g, (_, c) => hold('<code>' + c + '</code>'))
       // Images are shown as written.
       .replace(/!\[[^\]]*\]\([^)]*\)/g, m => hold(m))
+      .replace(/\[\[([^[\]|\u0000]+)(?:\|([^[\]\u0000]+))?\]\]/g, (_, page, label) =>
+        hold(`<a data-page="${page}">${label || page}</a>`))
       // Only web and mail links open. Any other target (a file, another app) is carried in
       // data-href: it does nothing when clicked and is written back unchanged.
       .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, t, u) =>
-        hold(`<a ${/^(https?:|mailto:)/i.test(u) ? '' : 'data-'}href="${u}">`) + t + '</a>')
-      // A bare address is text, but its _ and * must not turn into italics.
-      .replace(/https?:\/\/[^\s<]+/g, u => {
-        const end = u.match(/[*_~]*$/)[0];
-        return hold(u.slice(0, u.length - end.length)) + end;
+        hold(`<a ${/^(https?:|mailto:)/i.test(u) ? '' : 'data-'}href="${u}">`) + t.replace(ADDRESS, a => hold(a)) + '</a>')
+      .replace(ADDRESS, found => {
+        const [url, rest] = splitAddress(found);
+        return (/:\/\/.+/.test(url) ? hold(`<a data-bare href="${url}">${url}</a>`) : url) + rest;
       })
       .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
       .replace(/(^|[^*\w])\*(?!\s)(.+?)\*(?!\w)/g, '$1<i>$2</i>')
@@ -218,5 +239,5 @@
     return back(s);
   }
 
-  exports.MD = { parse, serialize, key, inlineToHtml, esc, LIST };
+  exports.MD = { parse, serialize, key, inlineToHtml, imageParts, esc, LIST };
 })(typeof module !== 'undefined' ? module.exports : window);
