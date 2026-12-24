@@ -87,6 +87,27 @@ const html = MD.inlineToHtml('a **b** *c* `<x>` ~~d~~ [e](javascript:void)');
 assert.strictEqual(html, 'a <b>b</b> <i>c</i> <code>&lt;x&gt;</code> <s>d</s> <a data-href="javascript:void">e</a>');
 // Addresses keep their _ and * instead of turning into italics.
 assert.strictEqual(MD.inlineToHtml('[s](./a/_b_.md) ![i](p/_x_.png) https://x.com/_y_/z *it*'),
-  '<a data-href="./a/_b_.md">s</a> ![i](p/_x_.png) https://x.com/_y_/z <i>it</i>');
-assert.strictEqual(MD.inlineToHtml('[x](https://a.com/_foo_/b) **https://a.com**'), '<a href="https://a.com/_foo_/b">x</a> <b>https://a.com</b>');
+  '<a data-href="./a/_b_.md">s</a> ![i](p/_x_.png) <a data-bare href="https://x.com/_y_/z">https://x.com/_y_/z</a> <i>it</i>');
+assert.strictEqual(MD.inlineToHtml('[x](https://a.com/_foo_/b) **https://a.com**'), '<a href="https://a.com/_foo_/b">x</a> <b><a data-bare href="https://a.com">https://a.com</a></b>');
+
+const bare = u => `<a data-bare href="${u}">${u}</a>`;
+for (const [md, want] of [
+  ['see https://a.com.', `see ${bare('https://a.com')}.`],
+  ['(https://a.com/x)', `(${bare('https://a.com/x')})`],
+  ['https://en.wikipedia.org/wiki/A_(b)', bare('https://en.wikipedia.org/wiki/A_(b)')],
+  ['"https://a.com/?a=1&b=2"', `&quot;${bare('https://a.com/?a=1&amp;b=2')}&quot;`],
+  ['https://a.com/?a&', bare('https://a.com/?a&amp;')],
+  ['https://', 'https://'],
+  ['[https://a.com](https://a.com)', '<a href="https://a.com">https://a.com</a>'],
+  ['https://a.com`x`', `${bare('https://a.com')}<code>x</code>`],
+  ['[[My_page_a]] and [[Plan|the plan]]', '<a data-page="My_page_a">My_page_a</a> and <a data-page="Plan">the plan</a>'],
+  ['[["><img src=x>]]', '<a data-page="&quot;&gt;&lt;img src=x&gt;">&quot;&gt;&lt;img src=x&gt;</a>'],
+  ['`[[not a link]]`', '<code>[[not a link]]</code>'],
+]) assert.strictEqual(MD.inlineToHtml(md), want);
+
+const pictures = 'text\n\n![A cat](../Attachments/cat (1).png "t")\n\n![](<my cat.png>)\n![x](a_(b).png)\n\ntext ![in](line.png)\n';
+assert.deepStrictEqual(MD.parse(pictures).map(b => b.type), ['p', 'p', 'image', 'image', 'p']);
+assert.strictEqual(MD.serialize(MD.parse(pictures)), pictures);
+assert.strictEqual(MD.serialize([{ type: 'image', text: '![](a.png)' }, { type: 'p', text: 'x' }]), '![](a.png)\n\nx\n');
+assert.deepStrictEqual(MD.imageParts('![A cat](cat.png "Title")'), { alt: 'A cat', src: 'cat.png' });
 console.log('md ok');

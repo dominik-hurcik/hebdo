@@ -95,5 +95,17 @@
     return { key, path, template };
   }
 
-  exports.CAL = { MONTHS, dateKey, isoWeek, monthGrid, formatRange, weeklyNote, dailyNote };
+  function previousNote(paths, key) {
+    const shape = key.includes('W') ? /^Journal\/(\d{4}-W\d{2})\.md$/ : /^Journal\/(\d{4}-\d{2}-\d{2})\.md$/;
+    return [...paths].filter(p => shape.test(p) && p.match(shape)[1] < key).sort().pop() || null;
+  }
+
+  function carryTodos(blocks, previous) {
+    const open = previous.filter(b => b.type === 'todo' && !b.checked && b.text.trim())
+      .map(b => ({ type: 'todo', checked: false, indent: 0, text: b.text }));
+    const at = blocks.findIndex(b => b.type === 'todo');
+    return at < 0 ? blocks : [...blocks.slice(0, at), ...open, ...blocks.slice(at)];
+  }
+
+  exports.CAL = { MONTHS, dateKey, isoWeek, monthGrid, formatRange, weeklyNote, dailyNote, previousNote, carryTodos };
 })(typeof module !== 'undefined' ? module.exports : window);

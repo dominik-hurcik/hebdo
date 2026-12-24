@@ -30,4 +30,13 @@ const dn = CAL.dailyNote(new Date(2026, 10, 26));
 assert.strictEqual(dn.path, 'Journal/2026-11-26.md');
 assert.ok(dn.template.includes('Thursday, Nov 26, 2026'));
 
+const paths = new Set(['Journal/2026-12-20.md', 'Journal/2026-12-23.md', 'Journal/2026-12-25.md', 'Journal/2026-W51.md', 'Journal/2026-12-23 call.md']);
+assert.strictEqual(CAL.previousNote(paths, '2026-12-24'), 'Journal/2026-12-23.md');
+assert.strictEqual(CAL.previousNote(paths, '2026-W52'), 'Journal/2026-W51.md');
+assert.strictEqual(CAL.previousNote(paths, '2026-12-20'), null);
+const { MD } = require('../ui/md.js');
+const yesterday = MD.parse('## Tasks\n\n- [x] done\n- [ ] open\n  - [ ] nested\n- [ ] \n');
+const today = MD.serialize(CAL.carryTodos(MD.parse(CAL.dailyNote(new Date(2026, 11, 24)).template), yesterday));
+assert.ok(today.includes('## Tasks\n\n- [ ] open\n- [ ] nested\n- [ ] \n\n## Notes'), today);
+
 console.log('cal ok');

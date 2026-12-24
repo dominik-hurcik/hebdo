@@ -6,6 +6,7 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 fn config_file() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -57,7 +58,11 @@ fn resolve(rel: &str) -> Result<PathBuf, String> {
 }
 
 fn rel(p: &Path) -> String {
-    p.strip_prefix(root()).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    rel_to(&root(), p)
+}
+
+fn rel_to(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
 fn clean_name(name: &str) -> Result<String, String> {
@@ -90,11 +95,19 @@ struct Node {
     children: Vec<Node>,
 }
 
-/// Linked folders can contain links back up the tree, so walks stop at this depth.
 const MAX_DEPTH: usize = 12;
+const ATTACHMENTS: &str = "Attachments";
 
-fn walk(dir: &Path, depth: usize) -> Vec<Node> {
-    if depth > MAX_DEPTH {
+fn is_generated(dir: &Path, name: &str) -> bool {
+    name == "node_modules" || dir.join("CACHEDIR.TAG").exists()
+}
+
+fn list_notes(root: &Path) -> Vec<Node> {
+    walk(root, root, &mut vec![root.canonicalize().unwrap_or_else(|_| root.into())])
+}
+
+fn walk(root: &Path, dir: &Path, open_folders: &mut Vec<PathBuf>) -> Vec<Node> {
+    if open_folders.len() > MAX_DEPTH + 1 {
         return vec![];
     }
     let Ok(rd) = fs::read_dir(dir) else { return vec![] };
@@ -106,16 +119,32 @@ fn walk(dir: &Path, depth: usize) -> Vec<Node> {
                 return None;
             }
             let p = e.path();
-            let link = e.file_type().is_ok_and(|t| t.is_symlink());
-            if p.is_dir() {
-                Some(Node { name, path: rel(&p), dir: true, link, children: walk(&p, depth + 1) })
+            let kind = e.file_type().ok()?;
+            let link = kind.is_symlink();
+            if kind.is_dir() || (link && p.is_dir()) {
+                if is_generated(&p, &name) {
+                    return None;
+                }
+                let real = if link { p.canonicalize().ok()? } else { open_folders.last()?.join(&name) };
+                let children = if open_folders.contains(&real) {
+                    vec![]
+                } else {
+                    open_folders.push(real);
+                    let children = walk(root, &p, open_folders);
+                    open_folders.pop();
+                    children
+                };
+                if name == ATTACHMENTS && children.is_empty() {
+                    return None;
+                }
+                Some(Node { name, path: rel_to(root, &p), dir: true, link, children })
             } else {
                 let title = name.strip_suffix(".md").or_else(|| name.strip_suffix(SKETCH))?.to_string();
-                Some(Node { name: title, path: rel(&p), dir: false, link: false, children: vec![] })
+                Some(Node { name: title, path: rel_to(root, &p), dir: false, link: false, children: vec![] })
             }
         })
         .collect();
-    out.sort_by(|a, b| b.dir.cmp(&a.dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out.sort_by_cached_key(|n| (!n.dir, n.name.to_lowercase()));
     out
 }
 
@@ -125,7 +154,7 @@ fn root_dir() -> String {
 }
 
 #[tauri::command]
-async fn choose_root_dir(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+async fn pick_root_dir(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     let picked = window
         .dialog()
@@ -138,13 +167,25 @@ async fn choose_root_dir(window: tauri::WebviewWindow) -> Result<Option<String>,
     if !path.is_dir() {
         return Err("invalid folder".into());
     }
-    let cleaned = path.to_string_lossy().to_string();
+    let shown = path.to_string_lossy().to_string();
+    *lock(&PICKED_ROOT) = Some(shown.clone());
+    Ok(Some(shown))
+}
+
+static PICKED_ROOT: Mutex<Option<String>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[tauri::command]
+fn use_picked_root_dir() -> Result<(), String> {
+    let picked = lock(&PICKED_ROOT).take().ok_or("no folder was picked")?;
     let cfg = config_file();
     if let Some(parent) = cfg.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(&cfg, &cleaned).map_err(|e| e.to_string())?;
-    Ok(Some(cleaned))
+    fs::write(&cfg, picked).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -162,10 +203,11 @@ fn open_url(url: String) -> Result<(), String> {
 const SKETCH: &str = ".excalidraw";
 const EMPTY_SKETCH: &str = r#"{"type":"excalidraw","version":2,"source":"hebdo","elements":[],"appState":{},"files":{}}"#;
 
-#[tauri::command]
+#[tauri::command(async)]
 fn tree() -> Vec<Node> {
-    let _ = fs::create_dir_all(root().join("Sketches"));
-    walk(&root(), 0)
+    let root = root();
+    let _ = fs::create_dir_all(root.join("Sketches"));
+    list_notes(&root)
 }
 
 #[tauri::command]
@@ -182,12 +224,98 @@ fn write_note(path: String, content: String, base: Option<String>) -> Result<boo
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     // Write to a temp file then rename, so a crash mid-write never corrupts a note.
+    let is_link = fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+    let p = if is_link { p.canonicalize().map_err(|e| e.to_string())? } else { p };
     let tmp = p.with_file_name(format!(".{}.tmp", p.file_name().unwrap().to_string_lossy()));
     fs::write(&tmp, &content).map_err(|e| e.to_string())?;
     let outside = base.is_some_and(|seen| fs::read_to_string(&p).is_ok_and(|now| now != seen));
     backup(&path, &p, &content, outside);
     fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+    settle_unsaved(&path, &content);
     Ok(outside)
+}
+
+#[derive(Default)]
+struct Unsaved {
+    page: Option<UnsavedPage>,
+    title: Option<(String, String)>,
+}
+
+struct UnsavedPage {
+    path: String,
+    content: String,
+    base: Option<String>,
+}
+
+static UNSAVED: Mutex<Unsaved> = Mutex::new(Unsaved { page: None, title: None });
+
+fn settle_unsaved(path: &str, saved: &str) {
+    let mut unsaved = lock(&UNSAVED);
+    let Some(u) = unsaved.page.as_mut().filter(|u| u.path == path) else { return };
+    if u.content == saved {
+        unsaved.page = None;
+    } else {
+        u.base = Some(saved.into());
+    }
+}
+
+#[tauri::command]
+fn hold_unsaved_page(path: String, content: Option<String>, base: Option<String>) {
+    lock(&UNSAVED).page = content.map(|content| UnsavedPage { path, content, base });
+}
+
+#[tauri::command]
+fn hold_unsaved_title(path: String, name: Option<String>) {
+    lock(&UNSAVED).title = name.map(|n| (path, n));
+}
+
+#[tauri::command]
+fn drop_unsaved() {
+    *lock(&UNSAVED) = Unsaved::default();
+}
+
+fn save_unsaved_on_exit() {
+    let Unsaved { page, title } = std::mem::take(&mut *lock(&UNSAVED));
+    if let Some(u) = page {
+        let _ = write_note(u.path, u.content, u.base);
+    }
+    if let Some((path, name)) = title {
+        let _ = rename(path, name);
+    }
+}
+
+const IMAGE_TYPES: [&str; 11] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "heic", "bmp", "tif", "tiff"];
+
+fn image_type(name: &str) -> Result<String, String> {
+    let ext = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase());
+    if IMAGE_TYPES.contains(&ext.as_str()) { Ok(ext) } else { Err("not an image".into()) }
+}
+
+#[tauri::command(async)]
+fn read_image(path: String) -> Result<tauri::ipc::Response, String> {
+    image_type(&path)?;
+    fs::read(resolve(&path)?).map(tauri::ipc::Response::new).map_err(|e| e.to_string())
+}
+
+fn store_image(ext: &str, bytes: &[u8]) -> Result<String, String> {
+    let ext = image_type(&format!(".{ext}"))?;
+    let dir = root().join(ATTACHMENTS);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut id = now();
+    let mut p = dir.join(format!("image-{id}.{ext}"));
+    while p.exists() {
+        id += 1;
+        p.set_file_name(format!("image-{id}.{ext}"));
+    }
+    fs::write(&p, bytes).map_err(|e| e.to_string())?;
+    Ok(rel(&p))
+}
+
+#[tauri::command]
+fn save_image(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("no image data".into()) };
+    let ext = request.headers().get("image-type").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    store_image(ext, bytes)
 }
 
 // ---------- page history ----------
@@ -387,8 +515,38 @@ fn move_item(path: String, dir: String) -> Result<String, String> {
         return Err("an item with that name already exists there".into());
     }
     fs::rename(&from, &to).map_err(|e| e.to_string())?;
-    move_history(&path, &rel(&to));
-    Ok(rel(&to))
+    let moved = rel(&to);
+    move_history(&path, &moved);
+    repoint_images(&to, &moved, path.matches('/').count(), moved.matches('/').count());
+    Ok(moved)
+}
+
+fn repoint_images(at: &Path, path: &str, old_depth: usize, new_depth: usize) {
+    if old_depth == new_depth || fs::symlink_metadata(at).map_or(true, |m| m.file_type().is_symlink()) {
+        return;
+    }
+    if at.is_dir() {
+        for e in fs::read_dir(at).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with('.') {
+                repoint_images(&e.path(), &format!("{path}/{name}"), old_depth + 1, new_depth + 1);
+            }
+        }
+        return;
+    }
+    if !path.ends_with(".md") {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(at) else { return };
+    let link = |depth: usize| format!("]({}{ATTACHMENTS}/", "../".repeat(depth));
+    let (old, new) = (link(old_depth), link(new_depth));
+    let repointed: String = text
+        .split_inclusive('\n')
+        .map(|l| if l.trim_start().starts_with("![") { l.replace(&old, &new) } else { l.into() })
+        .collect();
+    if repointed != text {
+        let _ = write_note(path.into(), repointed, Some(text));
+    }
 }
 
 #[tauri::command]
@@ -450,41 +608,31 @@ struct Hit {
     snippet: String,
 }
 
-#[tauri::command]
-fn search(query: String) -> Vec<Hit> {
-    fn notes(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-        if depth > MAX_DEPTH {
-            return;
-        }
-        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if e.file_name().to_string_lossy().starts_with('.') {
-                continue;
-            }
-            if p.is_dir() {
-                notes(&p, out, depth + 1);
-            } else if p.extension().is_some_and(|x| x == "md" || x == "excalidraw") {
-                out.push(p);
-            }
+fn pages(nodes: Vec<Node>, out: &mut Vec<Node>) {
+    for mut n in nodes {
+        if n.dir {
+            pages(std::mem::take(&mut n.children), out);
+        } else {
+            out.push(n);
         }
     }
+}
+
+#[tauri::command(async)]
+fn search(query: String) -> Vec<Hit> {
+    let root = root();
     let mut files = vec![];
-    notes(&root(), &mut files, 0);
+    pages(list_notes(&root), &mut files);
     let q = query.to_lowercase();
     let mut title_hits = vec![];
     let mut body_hits = vec![];
-    for p in files {
-        let title = p.file_stem().unwrap().to_string_lossy().to_string();
-        let path = rel(&p);
+    for Node { name: title, path, .. } in files {
         if title.to_lowercase().contains(&q) {
             title_hits.push(Hit { snippet: path.clone(), path, title });
-        } else if !q.is_empty() && p.extension().is_some_and(|x| x == "md") {
-            let body = fs::read_to_string(&p).unwrap_or_default();
-            if let Some(i) = body.to_lowercase().find(&q) {
-                // Snippet around the match; lowercase can shift byte offsets, so clamp to char boundaries.
-                let line_start = body.get(..i).and_then(|s| s.rfind('\n')).map_or(0, |n| n + 1);
-                let snippet: String = body[line_start..].chars().take(90).collect();
-                body_hits.push(Hit { path, title, snippet });
+        } else if !q.is_empty() && path.ends_with(".md") {
+            let body = fs::read_to_string(root.join(&path)).unwrap_or_default();
+            if let Some(line) = body.lines().find(|l| l.to_lowercase().contains(&q)) {
+                body_hits.push(Hit { path, title, snippet: line.chars().take(90).collect() });
             }
         }
     }
@@ -531,11 +679,17 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
-            root_dir, choose_root_dir, open_url, tree, read_note, write_note, create_note, open_or_create_note,
-            create_folder, rename, move_item, delete, search, history, read_version, link_folder, print_page
+            root_dir, pick_root_dir, use_picked_root_dir, open_url, tree, read_note, write_note, create_note, open_or_create_note,
+            create_folder, rename, move_item, delete, search, history, read_version, link_folder, print_page,
+            hold_unsaved_page, hold_unsaved_title, drop_unsaved, read_image, save_image
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Hebdo");
+        .build(tauri::generate_context!())
+        .expect("error while running Hebdo")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                save_unsaved_on_exit();
+            }
+        });
 }
 
 #[cfg(test)]
@@ -543,6 +697,126 @@ mod tests {
     use super::*;
     // Tests that point DOMINOTE_DIR at a temp folder must not run at the same time.
     static ROOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_root(name: &str, test: impl FnOnce(&Path)) {
+        let _lock = lock(&ROOT);
+        let base = std::env::temp_dir().join(format!("hebdo-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let notes = base.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        std::env::set_var("HEBDO_DIR", &notes);
+        test(&notes);
+        std::env::remove_var("HEBDO_DIR");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn all_paths() -> Vec<String> {
+        let mut out = vec![];
+        pages(tree(), &mut out);
+        out.into_iter().map(|n| n.path).collect()
+    }
+
+    #[test]
+    fn links_that_loop_are_listed_once() {
+        with_root("loop", |notes| {
+            let (a, b) = (notes.join("a"), notes.join("b"));
+            fs::create_dir_all(&a).unwrap();
+            fs::create_dir_all(&b).unwrap();
+            fs::write(a.join("one.md"), "x").unwrap();
+            for link in [a.join("self1"), a.join("self2"), b.join("to-a")] {
+                make_link(&a, &link).unwrap();
+            }
+            make_link(&b, &a.join("to-b")).unwrap();
+            assert_eq!(all_paths(), ["a/one.md", "b/to-a/one.md"]);
+        });
+    }
+
+    #[test]
+    fn generated_folders_are_not_listed_or_searched() {
+        with_root("generated", |notes| {
+            for d in ["node_modules/pkg", "target/doc", "docs"] {
+                fs::create_dir_all(notes.join(d)).unwrap();
+                fs::write(notes.join(d).join("README.md"), "needle").unwrap();
+            }
+            fs::write(notes.join("target/CACHEDIR.TAG"), "").unwrap();
+            assert_eq!(all_paths(), ["docs/README.md"]);
+            assert_eq!(search("needle".into()).len(), 1);
+        });
+    }
+
+    #[test]
+    fn saving_a_linked_page_updates_the_real_file() {
+        with_root("linked-page", |notes| {
+            let real = notes.parent().unwrap().join("real.md");
+            fs::write(&real, "old").unwrap();
+            make_link(&real, &notes.join("page.md")).unwrap();
+            write_note("page.md".into(), "new".into(), Some("old".into())).unwrap();
+            assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+            assert!(fs::symlink_metadata(notes.join("page.md")).unwrap().file_type().is_symlink());
+        });
+    }
+
+    #[test]
+    fn exit_saves_what_the_editor_had_not_saved_yet() {
+        with_root("exit", |notes| {
+            drop_unsaved();
+            fs::write(notes.join("a.md"), "one").unwrap();
+            hold_unsaved_page("a.md".into(), Some("two".into()), Some("one".into()));
+            hold_unsaved_title("a.md".into(), Some("b".into()));
+            save_unsaved_on_exit();
+            assert_eq!(fs::read_to_string(notes.join("b.md")).unwrap(), "two");
+            assert!(!notes.join("a.md").exists());
+
+            hold_unsaved_page("b.md".into(), Some("three".into()), Some("two".into()));
+            write_note("b.md".into(), "three".into(), Some("two".into())).unwrap();
+            fs::write(notes.join("b.md"), "from an agent").unwrap();
+            save_unsaved_on_exit();
+            assert_eq!(fs::read_to_string(notes.join("b.md")).unwrap(), "from an agent");
+        });
+    }
+
+    #[test]
+    fn saving_one_page_keeps_another_pages_unsaved_text() {
+        with_root("two-pages", |notes| {
+            hold_unsaved_page("b.md".into(), Some("same".into()), None);
+            write_note("a.md".into(), "same".into(), None).unwrap();
+            save_unsaved_on_exit();
+            assert_eq!(fs::read_to_string(notes.join("b.md")).unwrap(), "same");
+        });
+    }
+
+    #[test]
+    fn moving_pages_keeps_their_image_links_right() {
+        with_root("move-images", |notes| {
+            fs::create_dir_all(notes.join("Work/Deep")).unwrap();
+            fs::create_dir_all(notes.join("Old")).unwrap();
+            let page = "![](../Attachments/a.png)\r\ntext ](../Attachments/a.png)\n";
+            fs::write(notes.join("Work/Plan.md"), page).unwrap();
+            assert_eq!(move_item("Work/Plan.md".into(), "Old".into()).unwrap(), "Old/Plan.md");
+            assert_eq!(read_note("Old/Plan.md".into()).unwrap(), page);
+            move_item("Old/Plan.md".into(), "Work/Deep".into()).unwrap();
+            assert_eq!(read_note("Work/Deep/Plan.md".into()).unwrap(), page.replacen("](../", "](../../", 1));
+            move_item("Work/Deep".into(), "".into()).unwrap();
+            assert_eq!(read_note("Deep/Plan.md".into()).unwrap(), page);
+        });
+    }
+
+    #[test]
+    fn images_are_stored_in_attachments_and_hidden_from_the_sidebar() {
+        with_root("images", |notes| {
+            let saved: Vec<String> = ["a", "b", "c"].iter().map(|t| store_image("PNG", t.as_bytes()).unwrap()).collect();
+            for (p, text) in saved.iter().zip(["a", "b", "c"]) {
+                assert_eq!(fs::read_to_string(notes.join(p)).unwrap(), text);
+            }
+            assert!(store_image("sh", b"x").is_err());
+            assert!(read_image("a.md".into()).is_err());
+            assert!(read_image("../a.png".into()).is_err());
+            assert!(read_image(saved[0].clone()).is_ok());
+            assert!(tree().iter().all(|n| n.name != ATTACHMENTS));
+            fs::write(notes.join("Attachments/list.md"), "").unwrap();
+            assert!(tree().iter().any(|n| n.name == ATTACHMENTS));
+        });
+    }
 
     #[test]
     fn resolve_rejects_escapes() {
