@@ -172,6 +172,74 @@ const tests = {
     });
     assert.equal(await markdown(p), '[alpha](https://a.com/x_%28y%29) text\n\nsecond\n');
   },
+  async 'pasted Markdown source is formatted, even when it comes with HTML'(p) {
+    const source = '# Title\n\nSome **bold** text\n\n- one\n  - nested\n\n- [x] done\n\n```js\nlet a  = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n';
+    const lines = source.split('\n').map(l => l ? `<div><span style="color:#333">${l}</span></div>` : '<br>').join('');
+    const kinds = ['h1', 'p', 'ul', 'ul', 'todo', 'code', 'table'];
+    for (const wrapped of ['', `<meta charset="utf-8"><div style="white-space:pre">${lines}</div>`, `<pre style="white-space:pre-wrap">${source}</pre>`,
+      `<pre><code class="language-markdown">${source}</code></pre>`]) {
+      await show(p, '');
+      await caretAt(p, 0);
+      await p.evaluate(data => paste(data), { 'text/plain': source, 'text/html': wrapped });
+      assert.deepEqual(await p.evaluate(() => [...editor.children].map(b => b.dataset.type)), kinds, wrapped);
+      assert.equal(await markdown(p), source.replace('nested\n\n- [x]', 'nested\n- [x]'), wrapped);
+    }
+  },
+  async 'one pasted line of Markdown is formatted'(p) {
+    const pasteInto = async (page, text, rich = '') => {
+      await show(p, page);
+      await caretAt(p, 'end');
+      await p.evaluate(data => paste(data), { 'text/plain': text, 'text/html': rich });
+      return p.evaluate(() => [editor.children[0].dataset.type, editor.children[0].textContent]);
+    };
+    assert.deepEqual(await pasteInto('', '## Plan'), ['h2', 'Plan']);
+    assert.deepEqual(await pasteInto('', '## Plan', '<div><span>## Plan</span></div>'), ['h2', 'Plan']);
+    assert.deepEqual(await pasteInto('', '- [ ] call'), ['todo', 'call']);
+    assert.deepEqual(await pasteInto('say', ' **now** and [x](https://a.com) ok'), ['p', 'say now and x ok']);
+    assert.match(await html(p), /<b>now<\/b>/);
+    assert.equal(await markdown(p), 'say **now** and [x](https://a.com) ok');
+    await pasteInto('say', ' **now**');
+    await p.keyboard.type('later');
+    assert.equal(await markdown(p), 'say **now** later');
+    await pasteInto('see', ' [x](https://a.com)');
+    await p.keyboard.type('later');
+    assert.equal(await markdown(p), 'see [x](https://a.com) later');
+    assert.deepEqual(await pasteInto('say', ' # one'), ['p', 'say # one']);
+    assert.deepEqual(await pasteInto('say', ' 2 * 3 <b>'), ['p', 'say 2 * 3 <b>']);
+    await show(p, '| a |\n| --- |\n| b |\n');
+    await p.evaluate(() => { placeCaret(document.querySelector('td'), 'end'); paste({ 'text/plain': ' **c**' }); });
+    assert.match(await markdown(p), /\| b \*\*c\*\* \|/);
+    await show(p, '---\n');
+    await p.evaluate(() => { editor.firstElementChild.focus(); paste({ 'text/plain': 'a **b**' }); });
+    assert.equal(await markdown(p), '---\n\na **b**\n');
+  },
+  async 'pasted code and rich text keep their own structure'(p) {
+    const script = '# build\n- name: x\n';
+    const cases = [
+      [script, `<pre><code class="language-yaml">${script}</code></pre>`, ['code']],
+      [script, `<pre>${script}</pre>`, ['code']],
+      ['## a\n**b**', '<pre><code>## a\n**b**</code></pre>', ['code']],
+      ['1. see docs\nmore', '<div>1. see <a href="https://a.com">docs</a></div><div>more</div>', ['p', 'p']],
+    ];
+    for (const [text, rich, kinds] of cases) {
+      await show(p, '');
+      await caretAt(p, 0);
+      await p.evaluate(data => paste(data), { 'text/plain': text, 'text/html': rich });
+      assert.deepEqual(await p.evaluate(() => [...editor.children].map(b => b.dataset.type)), kinds, rich);
+    }
+    await show(p, '');
+    await caretAt(p, 0);
+    const took = await p.evaluate(() => {
+      const text = '\n'.repeat(3000) + 'x', start = performance.now();
+      paste({ 'text/plain': text, 'text/html': `<pre>${text}</pre>` });
+      return performance.now() - start;
+    });
+    assert.ok(took < 1000, `pasting many blank lines took ${took} ms`);
+    await show(p, '```\n```\n');
+    await caretAt(p, 0);
+    await p.evaluate(() => paste({ 'text/plain': '# a\n- **b**' }));
+    assert.equal(await markdown(p), '```\n# a\n- **b**\n```\n');
+  },
   async 'links open with Command and click'(p) {
     await show(p, 'https://a.com/b. [[Plan]] [[New idea]] [rel](Work/Plan.md)\n');
     const links = p.locator('.content a');

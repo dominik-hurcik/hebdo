@@ -49,6 +49,7 @@ Most note apps ship a full browser engine, sync servers and a database. Hebdo do
 - Links between pages. Type `[[` and pick a page. ⌘+Click opens it, or creates it if it does not exist yet. Renaming a page does not change the links to it.
 - Syntax highlighting for 36 languages, with automatic language detection.
 - Paste formatted text from Claude, web pages and other apps. Tables, headings, lists and code keep their structure.
+- Paste Markdown and it turns into formatting, also when you copy it from a code editor such as VS Code. Paste into a code block to keep it as written.
 - Folders and pages in a sidebar. Drag to move, right-click to rename, deleted items go to the Trash.
 - Built-in mini-calendar pinned to the bottom-left of the sidebar. Press ⌘T or click any day to open a daily note in `Journal/`, or click a week number for a weekly note. Today's new note starts with the to-dos you left open in the last one. You can turn that off in Settings. Empty days stay in-memory drafts until you type, so browsing never creates clutter.
 - Search across titles and page text with ⌘K, which lists your recent pages first, and find inside the open page with ⌘F.

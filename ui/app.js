@@ -1047,6 +1047,31 @@ function htmlToBlocks(html) {
   return out;
 }
 
+const RICH_INLINE = 'a[href], b:not([style*="font-weight:normal"]), strong, i, em, s, del, code';
+const CLEARLY_MARKDOWN = /^#{2,6} \S|^[ \t]*(?:```|~~~)|^[ \t]*[-*+] \[[ xX]\] |^[ \t]*(?:\|[ \t]*)?:?-{3,}:?[ \t]*\||\*\*[^*\s][^*\n]*\*\*|\[[^[\]\n]+\]\([^)\s]+\)/m;
+function isMarkdownSource(html, blocks, text) {
+  const body = new DOMParser().parseFromString(html, 'text/html').body;
+  if (blocks.length === 1 && blocks[0].type === 'code') {
+    return /^(md|mdx|markdown)$/i.test(blocks[0].lang) || (!body.querySelector('code') && CLEARLY_MARKDOWN.test(text));
+  }
+  return blocks.every(b => b.type === 'p') && !body.querySelector(RICH_INLINE) && MD.parse(text).some(b => b.type !== 'p');
+}
+
+function insertInline(field, text) {
+  const holder = document.createElement('template');
+  holder.innerHTML = MD.inlineToHtml(text);
+  if (!holder.content.querySelector(':not([data-bare])')) return document.execCommand('insertText', false, text);
+  const endsFormatted = holder.content.lastChild.nodeType === 1;
+  const isAtEnd = !aroundCaret(field).after.trim();
+  document.execCommand('insertHTML', false, holder.innerHTML);
+  if (endsFormatted && isAtEnd) {
+    const space = document.createTextNode(' ');
+    field.append(space);
+    getSelection().collapse(space, 1);
+  }
+  linkTitles(field);
+}
+
 function insertBlocks(block, blocks) {
   const els = blocks.map(makeBlock);
   if (!els.length) return;
@@ -1078,20 +1103,22 @@ editor.addEventListener('paste', e => {
     const blocks = htmlToBlocks(html);
     const single = blocks.length === 1 && blocks[0].type === 'p';
     // One paragraph (or any paste into a table cell) goes inline, keeping bold, links and code.
-    if (single || (cell && blocks.length)) {
+    const isSource = !cell && isMarkdownSource(html, blocks, text);
+    if (!isSource && (single || (cell && blocks.length))) {
       const t = cell ? blocks.map(b => b.text || (b.rows || []).flat().join(' ')).join(' ') : blocks[0].text;
       document.execCommand('insertHTML', false, MD.inlineToHtml(t));
       return;
     }
-    if (blocks.length) return insertBlocks(block, blocks);
+    if (!isSource && blocks.length) return insertBlocks(block, blocks);
   }
   if (!text) return;
-  if (plain || !text.includes('\n') || cell) {
-    document.execCommand('insertText', false, plain ? text : text.replace(/\s*\n\s*/g, ' '));
-    return;
-  }
-  // Multi-line plain text: treat it as Markdown. It is new here, so it is written the usual way.
-  insertBlocks(block, MD.parse(text).map(({ orig, ...b }) => b));
+  if (plain) return document.execCommand('insertText', false, text);
+  if (cell) return insertInline(cell, text.replace(/\s*\n\s*/g, ' '));
+  const blocks = MD.parse(text).map(({ orig, ...b }) => b);
+  const field = content(block);
+  const startsBlock = !field?.textContent.trim() && blocks.some(b => b.type !== 'p');
+  if (field && !text.includes('\n') && !startsBlock) return insertInline(field, text);
+  insertBlocks(block, blocks);
 });
 
 const carriesFiles = e => !sketchPath && e.dataTransfer?.types.includes('Files');
